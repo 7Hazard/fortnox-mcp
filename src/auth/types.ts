@@ -22,6 +22,9 @@ export class AuthRequiredError extends Error {
   constructor(
     public userId?: string,
     message?: string,
+    readonly code:
+      | "AUTHORIZATION_REQUIRED"
+      | "INSUFFICIENT_SCOPE" = "AUTHORIZATION_REQUIRED",
   ) {
     super(
       message ||

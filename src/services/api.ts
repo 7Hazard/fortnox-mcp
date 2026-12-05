@@ -1,4 +1,5 @@
 import axios, { AxiosError, AxiosRequestConfig } from "axios";
+import { FortnoxError } from "./errors.js";
 import {
   AuthRequiredError,
   EnvVarTokenProvider,
@@ -113,8 +114,10 @@ export async function fortnoxRequest<T>(
       (account !== configuredLocalAccount() ||
         listLocalAccounts().includes(account))
     ) {
-      throw new Error(
+      throw new FortnoxError(
         `Company '${account}' needs authorization. Use fortnox_connect_company with reconnect=true.`,
+        error.code,
+        "Reconnect the same Fortnox account using fortnox_connect_company with reconnect=true.",
       );
     }
     await ensureLocalAuth();
@@ -196,9 +199,11 @@ export async function fortnoxRequest<T>(
         error instanceof AxiosError &&
         (!error.response || error.response.status >= 500)
       ) {
-        throw new Error(
+        throw new FortnoxError(
           `${apiError.message} Write outcome is unknown. Verify the record in Fortnox before retrying.`,
-          { cause: apiError },
+          "WRITE_OUTCOME_UNKNOWN",
+          "Verify the record in Fortnox before retrying the write.",
+          error.response?.status,
         );
       }
       throw apiError;
@@ -220,6 +225,43 @@ export function handleApiError(error: unknown, context?: string): Error {
   if (error instanceof AxiosError) {
     const status = error.response?.status;
     const data = error.response?.data;
+    const upstream =
+      data?.ErrorInformation?.code ??
+      data?.ErrorInformation?.Code ??
+      data?.code ??
+      data?.error;
+    const fortnoxCode =
+      typeof upstream === "string" || typeof upstream === "number"
+        ? upstream
+        : undefined;
+    const createError = (message: string, code: string, action: string) =>
+      new FortnoxError(
+        `${prefix}${message}`,
+        code,
+        action,
+        status,
+        fortnoxCode,
+      );
+    switch (fortnoxCode) {
+      case "period_locked":
+        return createError(
+          "The bookkeeping period is locked.",
+          "PERIOD_LOCKED",
+          "Check the locked period in Fortnox before changing the posting date.",
+        );
+      case "insufficient_scope":
+        return createError(
+          "The Fortnox token is missing a required scope.",
+          "INSUFFICIENT_SCOPE",
+          "Authorize the required scope for the same company.",
+        );
+      case "module_not_enabled":
+        return createError(
+          "The Fortnox module is not enabled.",
+          "MODULE_UNAVAILABLE",
+          "Check the company's Fortnox licenses and module access.",
+        );
+    }
 
     // Extract Fortnox-specific error message
     const fortnoxError =
@@ -230,44 +272,57 @@ export function handleApiError(error: unknown, context?: string): Error {
 
     switch (status) {
       case 400:
-        return new Error(
-          `${prefix}Bad request: ${fortnoxError || "Invalid parameters"}. ` +
-            `Check that all required fields are provided and values are valid.`,
+        return createError(
+          `Bad request: ${fortnoxError || "Invalid parameters"}.`,
+          "INVALID_REQUEST",
+          "Check the required fields and values.",
         );
       case 401:
-        return new Error(
-          `${prefix}Authentication failed. The access token may be expired or invalid. ` +
-            `Try refreshing authentication.`,
+        return createError(
+          "Authentication failed. The access token may be expired or invalid.",
+          "AUTHORIZATION_REQUIRED",
+          "Refresh authorization for the same company.",
         );
       case 403:
-        return new Error(
-          `${prefix}Permission denied. Your API credentials don't have access to this resource. ` +
-            `Check your Fortnox app scopes.`,
+        return createError(
+          "Permission denied by Fortnox.",
+          "PERMISSION_DENIED",
+          "Check the app scopes and company module permissions.",
         );
       case 404:
-        return new Error(
-          `${prefix}Resource not found. The requested item does not exist or has been deleted.`,
+        return createError(
+          "Resource not found. The requested item does not exist or has been deleted.",
+          "NOT_FOUND",
+          "Verify the record identifier and company.",
         );
       case 429:
-        return new Error(
-          `${prefix}Rate limit exceeded. Fortnox allows 25 requests per 5 seconds. ` +
-            `Please wait before retrying.`,
+        return createError(
+          "Rate limit exceeded. Fortnox allows 25 requests per 5 seconds.",
+          "RATE_LIMITED",
+          "Wait before retrying.",
         );
       case 500:
       case 502:
       case 503:
-        return new Error(
-          `${prefix}Fortnox server error (${status}). The service may be temporarily unavailable. ` +
-            `Please try again later.`,
+        return createError(
+          `Fortnox server error (${status}). The service may be temporarily unavailable.`,
+          "UPSTREAM_UNAVAILABLE",
+          "Try again later.",
         );
       default:
-        return new Error(
-          `${prefix}API error ${status}: ${fortnoxError || JSON.stringify(data)}`,
+        return createError(
+          status === undefined
+            ? "Could not reach Fortnox."
+            : `API error ${status}: ${fortnoxError || "Unexpected response"}`,
+          status === undefined ? "UPSTREAM_UNAVAILABLE" : "UPSTREAM_ERROR",
+          "Check the error and Fortnox status before retrying.",
         );
     }
   }
 
   if (error instanceof Error) {
+    if (error instanceof FortnoxError || error instanceof AuthRequiredError)
+      return error;
     if (
       error.message.includes("ECONNABORTED") ||
       error.message.includes("timeout")

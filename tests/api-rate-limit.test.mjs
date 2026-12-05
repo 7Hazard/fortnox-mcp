@@ -7,7 +7,9 @@ import {
   RATE_LIMIT_REQUESTS,
   RATE_LIMIT_WINDOW_MS,
 } from "../dist/constants.js";
-import { fortnoxRequest } from "../dist/services/api.js";
+import { fortnoxRequest, handleApiError } from "../dist/services/api.js";
+import { runWithContext } from "../dist/auth/context.js";
+import { buildErrorResponse } from "../dist/services/formatters.js";
 
 initializeTokenProvider({
   async getAccessToken() {
@@ -79,13 +81,41 @@ test("429 reads respect Retry-After and stop after two retries; writes never ret
   assert.deepEqual(attempts, ["get", "get"]);
   context.mock.timers.tick(2000);
   await read;
-  await assert.rejects(
-    fortnoxRequest("/3/vouchers", "POST", {}),
-    /Rate limit exceeded/,
-  );
-  await assert.rejects(
-    fortnoxRequest("/unknown", "POST", {}),
-    /Write outcome is unknown/,
-  );
+  await assert.rejects(fortnoxRequest("/3/vouchers", "POST", {}), {
+    code: "RATE_LIMITED",
+    httpStatus: 429,
+  });
+  await assert.rejects(fortnoxRequest("/unknown", "POST", {}), {
+    code: "WRITE_OUTCOME_UNKNOWN",
+    httpStatus: 503,
+  });
   assert.deepEqual(attempts, ["get", "get", "get", "post", "post"]);
+});
+
+test("tool errors preserve text, account, and explicit upstream codes", () => {
+  const upstreamError = new axios.AxiosError(
+    "Mock failure",
+    undefined,
+    undefined,
+    undefined,
+    {
+      status: 400,
+      data: { ErrorInformation: { code: "period_locked" } },
+    },
+  );
+  const error = runWithContext({ account: "desati" }, () =>
+    handleApiError(upstreamError),
+  );
+  const result = buildErrorResponse(error);
+  assert.equal(result.isError, true);
+  assert.deepEqual(result.structuredContent.error, {
+    code: "PERIOD_LOCKED",
+    message: result.content[0].text,
+    account: "desati",
+    recommended_action:
+      "Check the locked period in Fortnox before changing the posting date.",
+    http_status: 400,
+    fortnox_code: "period_locked",
+  });
+  assert.equal(handleApiError(requestError({}, 403)).code, "PERMISSION_DENIED");
 });

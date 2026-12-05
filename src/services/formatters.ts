@@ -1,9 +1,15 @@
 import { ResponseFormat, CHARACTER_LIMIT } from "../constants.js";
+import { getRequestContext } from "../auth/context.js";
+import { AuthRequiredError } from "../auth/types.js";
+import { FortnoxError } from "./errors.js";
 
 /**
  * Format a monetary amount with currency
  */
-export function formatMoney(amount: number | undefined, currency = "SEK"): string {
+export function formatMoney(
+  amount: number | undefined,
+  currency = "SEK",
+): string {
   if (amount === undefined || amount === null) return "-";
   return `${amount.toLocaleString("sv-SE", { minimumFractionDigits: 2, maximumFractionDigits: 2 })} ${currency}`;
 }
@@ -42,32 +48,47 @@ export function truncateText(text: string, maxLength: number): string {
  */
 export function buildToolResponse<T>(
   textContent: string,
-  structuredOutput: T
+  structuredOutput: T,
 ): { content: Array<{ type: "text"; text: string }>; structuredContent: T } {
   // Truncate if exceeds character limit
   let finalText = textContent;
   if (textContent.length > CHARACTER_LIMIT) {
-    finalText = textContent.substring(0, CHARACTER_LIMIT - 100) +
+    finalText =
+      textContent.substring(0, CHARACTER_LIMIT - 100) +
       "\n\n---\n*Response truncated. Use filters or pagination to see more results.*";
   }
 
   return {
     content: [{ type: "text", text: finalText }],
-    structuredContent: structuredOutput
+    structuredContent: structuredOutput,
   };
 }
 
 /**
  * Build an error response
  */
-export function buildErrorResponse(error: unknown): {
-  isError: true;
-  content: Array<{ type: "text"; text: string }>;
-} {
+export function buildErrorResponse(error: unknown) {
   const message = error instanceof Error ? error.message : String(error);
+  const fortnoxError = error instanceof FortnoxError ? error : undefined;
   return {
-    isError: true,
-    content: [{ type: "text", text: message }]
+    isError: true as const,
+    content: [{ type: "text" as const, text: message }],
+    structuredContent: {
+      error: {
+        code:
+          fortnoxError?.code ??
+          (error instanceof AuthRequiredError ? error.code : "TOOL_ERROR"),
+        message,
+        account: fortnoxError?.account ?? getRequestContext()?.account ?? null,
+        recommended_action:
+          fortnoxError?.recommendedAction ??
+          (error instanceof AuthRequiredError
+            ? "Reconnect the same Fortnox company."
+            : "Check the error message before retrying."),
+        http_status: fortnoxError?.httpStatus ?? null,
+        fortnox_code: fortnoxError?.fortnoxCode ?? null,
+      },
+    },
   };
 }
 
@@ -78,7 +99,7 @@ export function formatPaginationInfo(
   total: number,
   page: number,
   limit: number,
-  showing: number
+  showing: number,
 ): string {
   const totalPages = Math.ceil(total / limit);
   const start = (page - 1) * limit + 1;
@@ -93,7 +114,7 @@ export function buildPaginationMeta(
   total: number,
   page: number,
   limit: number,
-  count: number
+  count: number,
 ): {
   total: number;
   page: number;
@@ -109,7 +130,7 @@ export function buildPaginationMeta(
     limit,
     count,
     has_more: page < totalPages,
-    total_pages: totalPages
+    total_pages: totalPages,
   };
 }
 
@@ -122,7 +143,7 @@ export function formatListMarkdown<T>(
   total: number,
   page: number,
   limit: number,
-  itemFormatter: (item: T) => string
+  itemFormatter: (item: T) => string,
 ): string {
   if (items.length === 0) {
     return `# ${title}\n\nNo results found.`;
@@ -132,7 +153,7 @@ export function formatListMarkdown<T>(
     `# ${title}`,
     "",
     formatPaginationInfo(total, page, limit, items.length),
-    ""
+    "",
   ];
 
   for (const item of items) {
@@ -148,15 +169,23 @@ export function formatListMarkdown<T>(
  */
 export function formatDetailMarkdown(
   title: string,
-  fields: Array<{ label: string; value: string | number | boolean | undefined }>
+  fields: Array<{
+    label: string;
+    value: string | number | boolean | undefined;
+  }>,
 ): string {
   const lines: string[] = [`# ${title}`, ""];
 
   for (const field of fields) {
-    if (field.value !== undefined && field.value !== null && field.value !== "") {
-      const displayValue = typeof field.value === "boolean"
-        ? formatBoolean(field.value)
-        : String(field.value);
+    if (
+      field.value !== undefined &&
+      field.value !== null &&
+      field.value !== ""
+    ) {
+      const displayValue =
+        typeof field.value === "boolean"
+          ? formatBoolean(field.value)
+          : String(field.value);
       lines.push(`- **${field.label}**: ${displayValue}`);
     }
   }
@@ -199,10 +228,11 @@ export function formatComparisonRow(
   label: string,
   current: number,
   previous: number,
-  isCount = false
+  isCount = false,
 ): string {
   const change = current - previous;
-  const percentChange = previous !== 0 ? (change / previous) * 100 : (current > 0 ? 100 : 0);
+  const percentChange =
+    previous !== 0 ? (change / previous) * 100 : current > 0 ? 100 : 0;
 
   const currentStr = isCount ? current.toString() : formatMoney(current);
   const previousStr = isCount ? previous.toString() : formatMoney(previous);
@@ -216,11 +246,11 @@ export function formatComparisonRow(
  */
 export function formatComparisonTableHeader(
   currentLabel: string,
-  previousLabel: string
+  previousLabel: string,
 ): string[] {
   return [
     `| Metric | ${currentLabel} | ${previousLabel} | Change |`,
-    "|--------|-------|----------|--------|"
+    "|--------|-------|----------|--------|",
   ];
 }
 
@@ -231,33 +261,39 @@ export function formatFunnelStage(
   stage: string,
   count: number,
   value: number,
-  conversionRate?: number
+  conversionRate?: number,
 ): string {
-  const rateStr = conversionRate !== undefined ? ` (${conversionRate.toFixed(1)}%)` : "";
+  const rateStr =
+    conversionRate !== undefined ? ` (${conversionRate.toFixed(1)}%)` : "";
   return `| ${stage} | ${count} | ${formatMoney(value)} |${rateStr}`;
 }
 
 /**
  * Format a funnel visualization in markdown
  */
-export function formatFunnelVisualization(stages: Array<{
-  name: string;
-  count: number;
-  value: number;
-  conversionFromPrevious?: number;
-}>): string {
+export function formatFunnelVisualization(
+  stages: Array<{
+    name: string;
+    count: number;
+    value: number;
+    conversionFromPrevious?: number;
+  }>,
+): string {
   const lines: string[] = [
     "## Sales Funnel",
     "",
     "| Stage | Count | Value | Conversion |",
-    "|-------|-------|-------|------------|"
+    "|-------|-------|-------|------------|",
   ];
 
   for (const stage of stages) {
-    const conversionStr = stage.conversionFromPrevious !== undefined
-      ? `${stage.conversionFromPrevious.toFixed(1)}%`
-      : "-";
-    lines.push(`| ${stage.name} | ${stage.count} | ${formatMoney(stage.value)} | ${conversionStr} |`);
+    const conversionStr =
+      stage.conversionFromPrevious !== undefined
+        ? `${stage.conversionFromPrevious.toFixed(1)}%`
+        : "-";
+    lines.push(
+      `| ${stage.name} | ${stage.count} | ${formatMoney(stage.value)} | ${conversionStr} |`,
+    );
   }
 
   return lines.join("\n");
@@ -266,21 +302,23 @@ export function formatFunnelVisualization(stages: Array<{
 /**
  * Format a cash flow projection table
  */
-export function formatCashFlowTable(periods: Array<{
-  period: string;
-  inflows: number;
-  outflows: number;
-  netFlow: number;
-  runningBalance: number;
-}>): string {
+export function formatCashFlowTable(
+  periods: Array<{
+    period: string;
+    inflows: number;
+    outflows: number;
+    netFlow: number;
+    runningBalance: number;
+  }>,
+): string {
   const lines: string[] = [
     "| Period | Inflows | Outflows | Net Flow | Balance |",
-    "|--------|---------|----------|----------|---------|"
+    "|--------|---------|----------|----------|---------|",
   ];
 
   for (const p of periods) {
     lines.push(
-      `| ${p.period} | ${formatMoney(p.inflows)} | ${formatMoney(p.outflows)} | ${formatMoney(p.netFlow)} | ${formatMoney(p.runningBalance)} |`
+      `| ${p.period} | ${formatMoney(p.inflows)} | ${formatMoney(p.outflows)} | ${formatMoney(p.netFlow)} | ${formatMoney(p.runningBalance)} |`,
     );
   }
 
@@ -300,7 +338,7 @@ export function formatPercent(value: number, decimals = 1): string {
  */
 export function formatRankingTable(
   headers: string[],
-  rows: string[][]
+  rows: string[][],
 ): string {
   const headerLine = `| ${headers.join(" | ")} |`;
   const separatorLine = `|${headers.map(() => "------").join("|")}|`;

@@ -36,10 +36,12 @@ export class DatabaseTokenProvider implements ITokenProvider {
       throw new AuthRequiredError(
         userId,
         "Fortnox authorization must be renewed because the stored token has insufficient scopes",
+        "INSUFFICIENT_SCOPE",
       );
     }
 
-    const needsRefresh = Date.now() >= tokens.expiresAt - TOKEN_REFRESH_BUFFER_MS;
+    const needsRefresh =
+      Date.now() >= tokens.expiresAt - TOKEN_REFRESH_BUFFER_MS;
 
     if (needsRefresh || !tokens.accessToken) {
       // Deduplicate concurrent refresh requests per user
@@ -81,10 +83,12 @@ export class DatabaseTokenProvider implements ITokenProvider {
   async exchangeAuthorizationCode(
     code: string,
     redirectUri: string,
-    userId: string
+    userId: string,
   ): Promise<TokenInfo> {
     const tokenUrl = `${FORTNOX_OAUTH_URL}/token`;
-    const auth = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString("base64");
+    const auth = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString(
+      "base64",
+    );
 
     try {
       const response = await axios.post<{
@@ -98,37 +102,45 @@ export class DatabaseTokenProvider implements ITokenProvider {
         new URLSearchParams({
           grant_type: "authorization_code",
           code: code,
-          redirect_uri: redirectUri
+          redirect_uri: redirectUri,
         }),
         {
           headers: {
-            "Authorization": `Basic ${auth}`,
-            "Content-Type": "application/x-www-form-urlencoded"
-          }
-        }
+            Authorization: `Basic ${auth}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        },
       );
 
       const tokens: TokenInfo = {
         accessToken: response.data.access_token,
         refreshToken: response.data.refresh_token,
         expiresAt: Date.now() + response.data.expires_in * 1000,
-        scope: response.data.scope
+        scope: response.data.scope,
       };
 
       await this.storeTokens(userId, tokens);
       return tokens;
     } catch (error) {
-      throw this.handleAuthError(error, "Failed to exchange authorization code");
+      throw this.handleAuthError(
+        error,
+        "Failed to exchange authorization code",
+      );
     }
   }
 
-  private async refreshAccessToken(userId: string, tokens: TokenInfo): Promise<string> {
+  private async refreshAccessToken(
+    userId: string,
+    tokens: TokenInfo,
+  ): Promise<string> {
     if (!tokens.refreshToken) {
       throw new Error("No refresh token available");
     }
 
     const tokenUrl = `${FORTNOX_OAUTH_URL}/token`;
-    const auth = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString("base64");
+    const auth = Buffer.from(`${this.clientId}:${this.clientSecret}`).toString(
+      "base64",
+    );
 
     try {
       const response = await axios.post<{
@@ -141,21 +153,21 @@ export class DatabaseTokenProvider implements ITokenProvider {
         tokenUrl,
         new URLSearchParams({
           grant_type: "refresh_token",
-          refresh_token: tokens.refreshToken
+          refresh_token: tokens.refreshToken,
         }),
         {
           headers: {
-            "Authorization": `Basic ${auth}`,
-            "Content-Type": "application/x-www-form-urlencoded"
-          }
-        }
+            Authorization: `Basic ${auth}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+        },
       );
 
       const newTokens: TokenInfo = {
         accessToken: response.data.access_token,
         refreshToken: response.data.refresh_token,
         expiresAt: Date.now() + response.data.expires_in * 1000,
-        scope: response.data.scope
+        scope: response.data.scope,
       };
 
       if (!hasRequiredFortnoxScopes(newTokens.scope)) {
@@ -163,6 +175,7 @@ export class DatabaseTokenProvider implements ITokenProvider {
         throw new AuthRequiredError(
           userId,
           "Fortnox authorization returned insufficient scopes",
+          "INSUFFICIENT_SCOPE",
         );
       }
 
@@ -178,13 +191,17 @@ export class DatabaseTokenProvider implements ITokenProvider {
     }
   }
 
-  getAuthorizationUrl(redirectUri: string, scopes: string[], state?: string): string {
+  getAuthorizationUrl(
+    redirectUri: string,
+    scopes: string[],
+    state?: string,
+  ): string {
     const params = new URLSearchParams({
       client_id: this.clientId,
       redirect_uri: redirectUri,
       scope: scopes.join(" "),
       response_type: "code",
-      access_type: "offline"
+      access_type: "offline",
     });
 
     if (state) {
@@ -201,20 +218,23 @@ export class DatabaseTokenProvider implements ITokenProvider {
 
       if (status === 401) {
         return new Error(
-          `${context}: Invalid credentials. Check Fortnox client configuration.`
+          `${context}: Invalid credentials. Check Fortnox client configuration.`,
         );
       }
       if (status === 400) {
-        const errorDesc = data?.error_description || data?.error || "Bad request";
+        const errorDesc =
+          data?.error_description || data?.error || "Bad request";
         return new Error(
-          `${context}: ${errorDesc}. The refresh token may be expired or revoked.`
+          `${context}: ${errorDesc}. The refresh token may be expired or revoked.`,
         );
       }
       return new Error(
-        `${context}: API error ${status} - ${JSON.stringify(data)}`
+        `${context}: API error ${status} - ${JSON.stringify(data)}`,
       );
     }
 
-    return new Error(`${context}: ${error instanceof Error ? error.message : String(error)}`);
+    return new Error(
+      `${context}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }

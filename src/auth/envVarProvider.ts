@@ -123,6 +123,7 @@ export class EnvVarTokenProvider implements ITokenProvider {
         throw new AuthRequiredError(
           this.account,
           "Fortnox authorization returned insufficient scopes.",
+          "INSUFFICIENT_SCOPE",
         );
       }
       const company = await verifyCompany?.(response.data.access_token);
@@ -185,6 +186,7 @@ export class EnvVarTokenProvider implements ITokenProvider {
         throw new AuthRequiredError(
           undefined,
           "Fortnox authorization returned insufficient scopes. Please re-authorize the application.",
+          "INSUFFICIENT_SCOPE",
         );
       }
 

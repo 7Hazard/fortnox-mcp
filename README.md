@@ -520,6 +520,14 @@ If Fortnox requests a wait longer than 30 seconds, the server returns the error
 without retrying. Writes are never retried automatically. After a timeout or
 server error on a write, verify the record in Fortnox before retrying.
 
+## Tool Errors
+
+Tool errors retain their readable message and expose `structuredContent.error`
+with `code`, `message`, `account`, `recommended_action`, `http_status`, and
+`fortnox_code`. Unknown fields are `null`. A `WRITE_OUTCOME_UNKNOWN` error means
+you must verify the result in Fortnox before retrying. A generic `PERMISSION_DENIED`
+does not distinguish OAuth scopes from company permissions or licenses.
+
 ## Development
 
 ```bash
