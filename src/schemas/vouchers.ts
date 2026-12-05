@@ -36,15 +36,10 @@ export const VoucherRowSchema = z
     project: z.string().max(20).optional().describe("Project code"),
   })
   .strict()
-  .refine(
-    (data) =>
-      (data.debit !== undefined && data.debit > 0) ||
-      (data.credit !== undefined && data.credit > 0),
-    {
-      message:
-        "Each row must have either a debit or credit amount greater than 0",
-    },
-  );
+  .refine((data) => (data.debit ?? 0) > 0 !== (data.credit ?? 0) > 0, {
+    message:
+      "Each row must have either a debit or credit amount greater than 0",
+  });
 
 export type VoucherRowInput = z.infer<typeof VoucherRowSchema>;
 
@@ -151,8 +146,9 @@ export const CreateVoucherSchema = z
       .describe("Voucher description (required)"),
     transaction_date: z
       .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format")
+      .date()
       .describe("Transaction date (YYYY-MM-DD, required)"),
+    financial_year_id: z.number().int().positive().optional(),
     rows: z
       .array(VoucherRowSchema)
       .min(2)

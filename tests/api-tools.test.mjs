@@ -230,6 +230,91 @@ test("ledger balances and bank candidates preserve coverage and exact cents", as
   assert.equal(partial.balance_ore, null);
 });
 
+test("voucher preview is read-only and posting requires exact cents", async (context) => {
+  const originalAdapter = axios.defaults.adapter;
+  const requests = [];
+  context.after(() => {
+    axios.defaults.adapter = originalAdapter;
+  });
+  axios.defaults.adapter = async (config) => {
+    requests.push(config);
+    let data;
+    if (config.method === "get") {
+      assert.ok(config.url.endsWith("/3/settings/lockedperiod"));
+      data = { LockedPeriod: { EndDate: "2026-12-01" } };
+    } else {
+      assert.equal(config.method, "post");
+      assert.ok(config.url.endsWith("/3/vouchers"));
+      assert.equal(config.params.financialyear, 4);
+      const { Voucher } = JSON.parse(config.data);
+      Voucher.VoucherRows[0].Description = "Stored by Fortnox";
+      data = { Voucher: { ...Voucher, VoucherNumber: 11, Year: 4 } };
+    }
+    return { status: 200, headers: {}, config, data };
+  };
+  const server = new McpServer({
+    name: "voucher-preview-test",
+    version: "1.0.0",
+  });
+  registerVoucherTools(server);
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  context.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const draft = {
+    voucher_series: "A",
+    transaction_date: "2026-12-01",
+    financial_year_id: 4,
+    description: "Receipt",
+    rows: [
+      { account_number: 6110, debit: 10.01 },
+      { account_number: 1930, credit: 10.01 },
+    ],
+  };
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  const locked = await call("fortnox_get_locked_period", {});
+  assert.equal(locked.structuredContent.locked_through, "2026-12-01");
+  const preview = await call("fortnox_preview_voucher", draft);
+  assert.equal(preview.structuredContent.period_locked, true);
+  assert.equal(preview.structuredContent.debit_ore, 1001);
+  for (const invalid of [
+    { ...draft, transaction_date: "2026-02-30" },
+    { ...draft, rows: [{ ...draft.rows[0], credit: 1 }, draft.rows[1]] },
+    { ...draft, rows: [draft.rows[0], { ...draft.rows[1], credit: 10.02 }] },
+    { ...draft, rows: [{ ...draft.rows[0], debit: 10.001 }, draft.rows[1]] },
+  ]) {
+    const rejected = await call("fortnox_create_voucher", invalid);
+    assert.equal(rejected.isError, true);
+  }
+  assert.deepEqual(
+    requests.map((request) => request.method),
+    ["get", "get"],
+  );
+  const created = await call("fortnox_create_voucher", {
+    ...draft,
+    transaction_date: "2026-12-02",
+  });
+  assert.equal(created.isError, undefined, created.content[0].text);
+  assert.deepEqual(created.structuredContent.voucher_ref, {
+    series: "A",
+    number: 11,
+    financial_year_id: 4,
+  });
+  assert.equal(
+    created.structuredContent.rows[0].description,
+    "Stored by Fortnox",
+  );
+  assert.deepEqual(
+    requests.map((request) => request.method),
+    ["get", "get", "post"],
+  );
+});
+
 test("local MCP policy hides and blocks writes and requires separate operation grants", async (context) => {
   const oldPolicy = process.env.FORTNOX_TOOL_POLICY;
   context.after(() => {

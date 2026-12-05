@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fortnoxRequest, fetchAllPages } from "../services/api.js";
+import { FortnoxError } from "../services/errors.js";
 import { ResponseFormat, FETCH_ALL_DELAY_MS } from "../constants.js";
 import {
   buildToolResponse,
@@ -155,6 +156,41 @@ function toOre(amount: number) {
     );
   }
   return ore;
+}
+
+function voucherTotals(rows: CreateVoucherInput["rows"]) {
+  const debit_ore = rows.reduce(
+    (total, row) => total + toOre(row.debit ?? 0),
+    0,
+  );
+  const credit_ore = rows.reduce(
+    (total, row) => total + toOre(row.credit ?? 0),
+    0,
+  );
+  if (
+    !Number.isSafeInteger(debit_ore) ||
+    !Number.isSafeInteger(credit_ore) ||
+    debit_ore !== credit_ore
+  ) {
+    throw new FortnoxError(
+      `Voucher is not balanced in ore: debit ${debit_ore}, credit ${credit_ore}.`,
+      "INVALID_REQUEST",
+      "Correct the voucher rows before posting.",
+    );
+  }
+  return { debit_ore, credit_ore };
+}
+
+async function readLockedPeriod() {
+  const result = await fortnoxRequest<unknown>("/3/settings/lockedperiod");
+  const response = z
+    .object({
+      LockedPeriod: z
+        .object({ EndDate: z.string().date().nullish() })
+        .nullish(),
+    })
+    .parse(result);
+  return response.LockedPeriod?.EndDate ?? null;
 }
 
 async function readLedger(params: z.infer<typeof ledgerRangeSchema>) {
@@ -396,6 +432,63 @@ interface VoucherSeriesListResponse {
  * Register all voucher-related tools
  */
 export function registerVoucherTools(server: McpServer): void {
+  server.registerTool(
+    "fortnox_get_locked_period",
+    {
+      description:
+        "Retrieve the Fortnox locked bookkeeping period end date; null means no period is locked.",
+      inputSchema: z.object({}),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async () => {
+      try {
+        const result = { locked_through: await readLockedPeriod() };
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
+
+  server.registerTool(
+    "fortnox_preview_voucher",
+    {
+      description:
+        "Validate a proposed voucher and check the locked period without creating it. Fortnox checks account and series availability when posting.",
+      inputSchema: CreateVoucherSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (params) => {
+      try {
+        const totals = voucherTotals(params.rows);
+        const locked_through = await readLockedPeriod();
+        const result = {
+          ...totals,
+          transaction_date: params.transaction_date,
+          voucher_series: params.voucher_series,
+          financial_year_id: params.financial_year_id ?? null,
+          row_count: params.rows.length,
+          locked_through,
+          period_locked:
+            locked_through !== null &&
+            params.transaction_date <= locked_through,
+        };
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
   server.registerTool(
     "fortnox_reconcile_bank_export",
     {
@@ -807,21 +900,7 @@ Example:
     },
     async (params: CreateVoucherInput) => {
       try {
-        // Validate that debits equal credits
-        let totalDebit = 0;
-        let totalCredit = 0;
-        for (const row of params.rows) {
-          totalDebit += row.debit || 0;
-          totalCredit += row.credit || 0;
-        }
-
-        if (Math.abs(totalDebit - totalCredit) > 0.01) {
-          return buildErrorResponse(
-            new Error(
-              `Voucher is not balanced. Total debit (${totalDebit}) must equal total credit (${totalCredit}).`,
-            ),
-          );
-        }
+        const { debit_ore } = voucherTotals(params.rows);
 
         const voucherData: Record<string, unknown> = {
           VoucherSeries: params.voucher_series,
@@ -850,6 +929,7 @@ Example:
           "/3/vouchers",
           "POST",
           { Voucher: voucherData },
+          { financialyear: params.financial_year_id },
         );
         const voucher = response.Voucher;
 
@@ -860,6 +940,21 @@ Example:
           voucher_number: voucher.VoucherNumber,
           description: voucher.Description,
           transaction_date: voucher.TransactionDate,
+          voucher_ref: {
+            series: voucher.VoucherSeries,
+            number: voucher.VoucherNumber,
+            financial_year_id: voucher.Year ?? null,
+          },
+          rows:
+            voucher.VoucherRows?.map((row) => ({
+              account_number: row.Account,
+              debit: row.Debit ?? 0,
+              credit: row.Credit ?? 0,
+              description: row.Description ?? null,
+              cost_center: row.CostCenter ?? null,
+              project: row.Project ?? null,
+              removed: row.Removed === true,
+            })) ?? null,
         };
 
         let textContent: string;
@@ -871,7 +966,7 @@ Example:
             `**Voucher**: ${voucher.VoucherSeries}${voucher.VoucherNumber}\n` +
             `**Description**: ${voucher.Description}\n` +
             `**Date**: ${formatDisplayDate(voucher.TransactionDate)}\n` +
-            `**Total**: ${formatMoney(totalDebit)}\n\n` +
+            `**Total**: ${formatMoney(debit_ore / 100)}\n\n` +
             `Voucher has been successfully created and booked.`;
         }
 

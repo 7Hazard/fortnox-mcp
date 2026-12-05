@@ -247,6 +247,12 @@ neither sublist row completeness nor SIE equivalence has been verified live.
 
 ### Voucher Management
 
+`fortnox_preview_voucher` checks the draft's date, row amounts, exact balance in
+ore, and locked period without posting. `fortnox_get_locked_period` returns the
+inclusive lock date independently. Account and series availability are checked
+by Fortnox at posting, not by the preview. `fortnox_create_voucher` accepts an
+optional `financial_year_id` and returns Fortnox's stored rows when available.
+
 - `fortnox_list_vouchers` - List vouchers (journal entries)
 - `fortnox_get_voucher` - Get voucher details with rows
 - `fortnox_create_voucher` - Create manual voucher
