@@ -47,6 +47,50 @@ function buildApiResponse<T>(output: T) {
   };
 }
 
+function attachmentResult(operationId: string, data: unknown) {
+  const upload =
+    operationId === "ArchiveController_doCreate" ||
+    operationId === "InboxController_doCreate";
+  if (upload) {
+    const response = z
+      .object({
+        File: z.object({ Id: z.string().min(1), Name: z.string().optional() }),
+      })
+      .safeParse(data);
+    return {
+      status: "uploaded",
+      file_id: response.success ? response.data.File.Id : null,
+      name: response.success ? (response.data.File.Name ?? null) : null,
+    };
+  }
+  if (operationId === "VoucherFileConnectionController_doCreate") {
+    const response = z
+      .object({
+        VoucherFileConnection: z.object({
+          FileId: z.string(),
+          Name: z.string().optional(),
+          VoucherSeries: z.string(),
+          VoucherNumber: z.string(),
+          VoucherYear: z.number().optional(),
+        }),
+      })
+      .safeParse(data);
+    if (!response.success) return undefined;
+    const connection = response.data.VoucherFileConnection;
+    return {
+      status: "linked",
+      file_id: connection.FileId,
+      name: connection.Name ?? null,
+      voucher_ref: {
+        series: connection.VoucherSeries,
+        number: connection.VoucherNumber,
+        voucher_year: connection.VoucherYear ?? null,
+      },
+    };
+  }
+  return undefined;
+}
+
 const ListOperationsSchema = z.object({
   search: z
     .string()
@@ -675,11 +719,13 @@ export function registerFortnoxApiTools(
           };
         }
       }
+      const attachment = attachmentResult(operation_id, data);
       const output = {
         operation_id,
         method: operation.method,
         path: endpoint,
         data,
+        ...(attachment ? { attachment } : {}),
       };
       return buildApiResponse(output);
     } catch (error) {
@@ -1070,12 +1116,22 @@ export function registerFortnoxApiTools(
     "fortnox_create_voucher_file_connection",
     {
       title: "Create Fortnox Voucher File Connection",
-      description: "Connect an archive file to a voucher.",
+      description:
+        "Connect an uploaded file to a voucher. Use attachment.file_id from the upload result.",
       inputSchema: z.object({
-        file_id: z.string().min(1),
+        file_id: z
+          .string()
+          .min(1)
+          .describe("Fortnox File.Id from the upload, not ArchiveFileId."),
         voucher_number: z.string().min(1),
         voucher_series: z.string().min(1),
-        voucher_year: z.number().int().optional(),
+        voucher_year: z
+          .number()
+          .int()
+          .optional()
+          .describe(
+            "Optional legacy override; omit unless needed to specify the voucher year.",
+          ),
         voucher_description: z.string().optional(),
       }),
       annotations: createAnnotations,
@@ -1185,11 +1241,19 @@ export function registerFortnoxApiTools(
     {
       title: "Get Fortnox Archive File",
       description:
-        "Retrieve an archive file by ID. Binary files are returned as base64 in data.data.",
+        "Retrieve an archive file by archive item ID. Binary files are returned as base64 in data.data.",
       inputSchema: z.object({
-        id: z.string().min(1),
-        path: z.string().optional(),
-        file_id: z.string().optional(),
+        id: z.string().min(1).describe("Archive item ID for the URL path."),
+        path: z
+          .string()
+          .optional()
+          .describe("Optional archive folder path, not a local file path."),
+        file_id: z
+          .string()
+          .optional()
+          .describe(
+            "Optional file ID from a file attachment; distinct from the URL item ID.",
+          ),
       }),
       annotations: readOnlyAnnotations,
     },

@@ -250,6 +250,12 @@ result with `complete: false` is not evidence that an entry is absent.
 - `fortnox_create_voucher_file_connection` - Connect a file to a voucher
 - `fortnox_delete_voucher_file_connection` - Remove a voucher file connection
 
+Pass `attachment.file_id` from an archive or inbox upload to the voucher
+connection tool. It is Fortnox `File.Id`, not `ArchiveFileId`. Uploads report
+`attachment.status: "uploaded"`; a confirmed link reports `"linked"`, the target
+`voucher_ref`, and the attachment name when Fortnox returns it. Omit `voucher_year`
+unless you need to specify it explicitly.
+
 ### Archive
 
 - `fortnox_list_archive` - List archive folders and files

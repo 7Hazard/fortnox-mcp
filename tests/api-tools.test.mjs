@@ -534,8 +534,26 @@ test("dedicated archive and voucher connection actions use documented requests",
   const filePath = join(temporaryDirectory, "receipt.pdf");
   axios.defaults.adapter = async (config) => {
     requests.push(config);
+    const data =
+      config.method === "post" && config.url.endsWith("/3/archive")
+        ? {
+            File: {
+              Id: "file/id",
+              ArchiveFileId: "archive/id",
+              Name: "receipt.pdf",
+            },
+          }
+        : config.method === "post" &&
+            config.url.endsWith("/3/voucherfileconnections")
+          ? {
+              VoucherFileConnection: {
+                ...JSON.parse(config.data).VoucherFileConnection,
+                Name: "receipt.pdf",
+              },
+            }
+          : { ok: true };
     return {
-      data: { ok: true },
+      data,
       status: 200,
       statusText: "OK",
       headers: {},
@@ -570,6 +588,12 @@ test("dedicated archive and voucher connection actions use documented requests",
     assert.equal(result.isError, undefined);
     assert.equal(requests.at(-1).method, "post");
     assert.ok(requests.at(-1).url.endsWith("/3/voucherfileconnections"));
+    assert.deepEqual(result.structuredContent.attachment, {
+      status: "linked",
+      file_id: "file/id",
+      name: "receipt.pdf",
+      voucher_ref: { series: "A", number: "123", voucher_year: 4 },
+    });
     assert.deepEqual(JSON.parse(requests.at(-1).data), {
       VoucherFileConnection: {
         FileId: "file/id",
@@ -604,6 +628,16 @@ test("dedicated archive and voucher connection actions use documented requests",
     assert.equal(result.isError, undefined);
     assert.equal(requests.at(-1).method, "post");
     assert.ok(requests.at(-1).url.endsWith("/3/archive"));
+    assert.deepEqual(result.structuredContent.attachment, {
+      status: "uploaded",
+      file_id: "file/id",
+      name: "receipt.pdf",
+    });
+    const uploadFileId = result.structuredContent.attachment.file_id;
+    assert.equal(
+      result.structuredContent.data.File.ArchiveFileId,
+      "archive/id",
+    );
     assert.deepEqual(requests.at(-1).params, {
       folderid: "folder",
       path: "receipts",
@@ -612,6 +646,17 @@ test("dedicated archive and voucher connection actions use documented requests",
     assert.equal(uploaded.name, "receipt.pdf");
     assert.equal(uploaded.type, "application/pdf");
     assert.deepEqual(Buffer.from(await uploaded.arrayBuffer()), fileBytes);
+
+    result = await call("fortnox_create_voucher_file_connection", {
+      file_id: uploadFileId,
+      voucher_number: "123",
+      voucher_series: "A",
+    });
+    assert.equal(result.structuredContent.attachment.status, "linked");
+    assert.equal(
+      JSON.parse(requests.at(-1).data).VoucherFileConnection.VoucherYear,
+      undefined,
+    );
 
     result = await call("fortnox_upload_archive_file", {
       file: { file_path: filePath },
