@@ -1,0 +1,91 @@
+import assert from "node:assert/strict";
+import { setImmediate } from "node:timers/promises";
+import test from "node:test";
+import axios from "axios";
+import { initializeTokenProvider } from "../dist/auth/index.js";
+import {
+  RATE_LIMIT_REQUESTS,
+  RATE_LIMIT_WINDOW_MS,
+} from "../dist/constants.js";
+import { fortnoxRequest } from "../dist/services/api.js";
+
+initializeTokenProvider({
+  async getAccessToken() {
+    return "fake-token";
+  },
+});
+
+function mockAdapter(context, adapter) {
+  const original = axios.defaults.adapter;
+  axios.defaults.adapter = adapter;
+  context.after(() => {
+    axios.defaults.adapter = original;
+  });
+}
+
+function response(config, status = 200, headers = {}) {
+  return { data: { ok: true }, status, headers, config };
+}
+
+function requestError(config, status, headers) {
+  return new axios.AxiosError(
+    "Mock failure",
+    undefined,
+    config,
+    undefined,
+    response(config, status, headers),
+  );
+}
+
+test("concurrent requests acquire separate slots across rate windows", async (context) => {
+  context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+  let attempts = 0;
+  mockAdapter(context, async (config) => {
+    attempts++;
+    return response(config);
+  });
+  const requests = Array.from({ length: RATE_LIMIT_REQUESTS * 2 + 1 }, () =>
+    fortnoxRequest("/3/vouchers"),
+  );
+  await setImmediate();
+  assert.equal(attempts, RATE_LIMIT_REQUESTS);
+  context.mock.timers.tick(RATE_LIMIT_WINDOW_MS + 50);
+  await setImmediate();
+  assert.equal(attempts, RATE_LIMIT_REQUESTS * 2);
+  context.mock.timers.tick(RATE_LIMIT_WINDOW_MS + 50);
+  await Promise.all(requests);
+  assert.equal(attempts, requests.length);
+});
+
+test("429 reads respect Retry-After and stop after two retries; writes never retry", async (context) => {
+  context.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 60000 });
+  const attempts = [];
+  mockAdapter(context, async (config) => {
+    attempts.push(config.method);
+    throw requestError(config, config.url.endsWith("/unknown") ? 503 : 429, {
+      "Retry-After": "2",
+    });
+  });
+  const read = assert.rejects(
+    fortnoxRequest("/3/vouchers"),
+    /Rate limit exceeded/,
+  );
+  await setImmediate();
+  context.mock.timers.tick(1999);
+  await setImmediate();
+  assert.deepEqual(attempts, ["get"]);
+  context.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(attempts, ["get", "get"]);
+  context.mock.timers.tick(2000);
+  await read;
+  await assert.rejects(
+    fortnoxRequest("/3/vouchers", "POST", {}),
+    /Rate limit exceeded/,
+  );
+  await assert.rejects(
+    fortnoxRequest("/unknown", "POST", {}),
+    /Write outcome is unknown/,
+  );
+  assert.deepEqual(attempts, ["get", "get", "get", "post", "post"]);
+});

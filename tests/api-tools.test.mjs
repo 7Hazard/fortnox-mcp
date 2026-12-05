@@ -10,6 +10,8 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { initializeTokenProvider } from "../dist/auth/index.js";
 import { registerFortnoxApiTools } from "../dist/tools/api.js";
 import { enableLocalCompanyRouting } from "../dist/tools/localCompanies.js";
+import { enableToolPolicy } from "../dist/server/toolPolicy.js";
+import { registerVoucherTools } from "../dist/tools/vouchers.js";
 
 const tools = new Map();
 registerFortnoxApiTools({
@@ -28,6 +30,186 @@ initializeTokenProvider({
   getTokenInfo() {
     return null;
   },
+});
+
+test("voucher tools exclude removed rows and report missing details", async (context) => {
+  const voucher = {
+    VoucherSeries: "A",
+    VoucherNumber: 86,
+    TransactionDate: "2026-12-01",
+    Description: "Bank",
+    Year: 4,
+    VoucherRows: [
+      { Account: 1930, Debit: 100 },
+      {
+        Account: 1930,
+        Credit: 200,
+        Removed: true,
+        Description: "Removed correction",
+      },
+    ],
+  };
+  const missing = {
+    VoucherSeries: "A",
+    VoucherNumber: 80,
+    TransactionDate: "2026-12-01",
+    Description: "Other",
+  };
+  const originalAdapter = axios.defaults.adapter;
+  context.after(() => {
+    axios.defaults.adapter = originalAdapter;
+  });
+  axios.defaults.adapter = async (config) => {
+    if (config.url.endsWith("/A/80")) throw new Error("Unavailable");
+    const data = config.url.endsWith("/A/86")
+      ? { Voucher: voucher }
+      : {
+          Vouchers: [voucher, missing],
+          MetaInformation: { "@TotalResources": 2 },
+        };
+    return { data, status: 200, statusText: "OK", headers: {}, config };
+  };
+  const server = new McpServer({ name: "voucher-test", version: "1.0.0" });
+  registerVoucherTools(server);
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  context.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const get = (include_removed) =>
+    client.callTool({
+      name: "fortnox_get_voucher",
+      arguments: {
+        voucher_series: "A",
+        voucher_number: 86,
+        include_removed,
+        response_format: "json",
+      },
+    });
+  assert.equal((await get(false)).structuredContent.rows.length, 1);
+  assert.equal((await get(true)).structuredContent.rows[1].removed, true);
+  const activity = await client.callTool({
+    name: "fortnox_account_activity",
+    arguments: {
+      account_number: 1930,
+      financial_year: 4,
+      include_summary: true,
+      response_format: "json",
+    },
+  });
+  assert.equal(activity.structuredContent.summary[0].total_credit, 0);
+  assert.equal(activity.structuredContent.summary[0].debit_minus_credit, 100);
+  for (const include_removed of [false, true]) {
+    const result = await client.callTool({
+      name: "fortnox_search_vouchers",
+      arguments: {
+        search_text: "correction",
+        financial_year: 4,
+        include_rows: true,
+        include_removed,
+      },
+    });
+    const output = result.structuredContent;
+    assert.equal(output.matching_count, include_removed ? 1 : 0);
+    assert.equal(output.complete, false);
+    assert.equal(output.truncated, false);
+    assert.equal(output.attempted, 2);
+    assert.equal(output.succeeded, 1);
+    assert.equal(output.failed, 1);
+    assert.deepEqual(output.missing_vouchers, [
+      { voucher_series: "A", voucher_number: 80 },
+    ]);
+    assert.match(result.content[0].text, /Incomplete scan/);
+  }
+});
+
+test("local MCP policy hides and blocks writes and requires separate operation grants", async (context) => {
+  const oldPolicy = process.env.FORTNOX_TOOL_POLICY;
+  context.after(() => {
+    if (oldPolicy === undefined) delete process.env.FORTNOX_TOOL_POLICY;
+    else process.env.FORTNOX_TOOL_POLICY = oldPolicy;
+  });
+  const account = process.env.FORTNOX_ACCOUNT ?? "__default__";
+  const write = "fortnox_create_voucher";
+  const generic = "fortnox_call_api_operation";
+  const read = "fortnox_get_voucher";
+  let invoked = 0;
+  let reads = 0;
+  const originalAdapter = axios.defaults.adapter;
+  context.after(() => {
+    axios.defaults.adapter = originalAdapter;
+  });
+  axios.defaults.adapter = async (config) => {
+    if (config.method === "get" && config.url.endsWith("/3/vouchers/A/86")) {
+      reads++;
+      return {
+        data: {
+          Voucher: { VoucherSeries: "A", VoucherNumber: 86, VoucherRows: [] },
+        },
+        status: 200,
+        headers: {},
+        config,
+      };
+    }
+    invoked++;
+    throw new Error("Unexpected request");
+  };
+  for (const rule of [
+    undefined,
+    { tools: [read] },
+    { tools: [read, generic], operations: ["ArchiveController_doIndex"] },
+  ]) {
+    if (rule)
+      process.env.FORTNOX_TOOL_POLICY = JSON.stringify({
+        local: { [account]: rule },
+      });
+    else delete process.env.FORTNOX_TOOL_POLICY;
+    const server = new McpServer({ name: "policy-test", version: "1.0.0" });
+    enableToolPolicy(server);
+    registerVoucherTools(server);
+    registerFortnoxApiTools(server);
+    const client = new Client({ name: "test-client", version: "1.0.0" });
+    const [clientTransport, serverTransport] =
+      InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(serverTransport);
+      await client.connect(clientTransport);
+      const listed = (await client.listTools()).tools.map((tool) => tool.name);
+      if (rule) {
+        assert.deepEqual(listed, rule.tools);
+      } else {
+        assert.ok(listed.includes(read));
+        assert.ok(listed.includes(write));
+        assert.ok(!listed.includes(generic));
+        const response = await client.callTool({
+          name: read,
+          arguments: {
+            voucher_series: "A",
+            voucher_number: 86,
+            response_format: "json",
+          },
+        });
+        assert.equal(response.structuredContent.voucher_number, 86);
+      }
+      for (const [name, args] of [
+        ...(rule ? [[write, {}]] : []),
+        [generic, { operation_id: "ArchiveController_doCreate" }],
+      ]) {
+        const result = await client.callTool({ name, arguments: args });
+        assert.equal(result.isError, true);
+        assert.match(result.content[0].text, /policy denies/i);
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  }
+  assert.equal(invoked, 0);
+  assert.equal(reads, 1);
 });
 
 test("multipart file paths work locally without directory configuration", async (context) => {

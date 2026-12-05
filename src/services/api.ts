@@ -38,32 +38,41 @@ export interface FortnoxRequestOptions {
 
 // Rate limiting state
 let requestTimestamps: number[] = [];
+let rateLimitQueue = Promise.resolve();
+const maxReadRetries = 2;
+const maxRetryDelayMs = 30000;
 
 /**
  * Simple rate limiter for Fortnox API (25 requests per 5 seconds)
  */
-async function waitForRateLimit(): Promise<void> {
-  const now = Date.now();
-
-  // Remove timestamps outside the window
-  requestTimestamps = requestTimestamps.filter(
-    (ts) => now - ts < RATE_LIMIT_WINDOW_MS,
-  );
-
-  // If at limit, wait for oldest request to expire
-  if (requestTimestamps.length >= RATE_LIMIT_REQUESTS) {
-    const oldestTimestamp = requestTimestamps[0];
-    const waitTime = RATE_LIMIT_WINDOW_MS - (now - oldestTimestamp) + 50; // +50ms buffer
-    if (waitTime > 0) {
-      await new Promise((resolve) => setTimeout(resolve, waitTime));
+function waitForRateLimit(): Promise<void> {
+  const slot = rateLimitQueue.then(async () => {
+    while (true) {
+      const now = Date.now();
+      requestTimestamps = requestTimestamps.filter(
+        (timestamp) => now - timestamp < RATE_LIMIT_WINDOW_MS,
+      );
+      if (requestTimestamps.length < RATE_LIMIT_REQUESTS) {
+        requestTimestamps.push(now);
+        return;
+      }
+      await delay(RATE_LIMIT_WINDOW_MS - (now - requestTimestamps[0]) + 50);
     }
-    // Clean up again after waiting
-    requestTimestamps = requestTimestamps.filter(
-      (ts) => Date.now() - ts < RATE_LIMIT_WINDOW_MS,
-    );
-  }
+  });
+  rateLimitQueue = slot;
+  return slot;
+}
 
-  requestTimestamps.push(Date.now());
+function retryDelayMs(retryAfter: unknown, retries: number): number {
+  const value =
+    typeof retryAfter === "string" || typeof retryAfter === "number"
+      ? String(retryAfter).trim()
+      : "";
+  if (/^\d+$/.test(value)) return Number(value) * 1000;
+  const date = Date.parse(value);
+  return Number.isFinite(date)
+    ? Math.max(0, date - Date.now())
+    : 1000 * 2 ** retries;
 }
 
 /**
@@ -77,8 +86,6 @@ export async function fortnoxRequest<T>(
   params?: Record<string, FortnoxQueryValue>,
   options: FortnoxRequestOptions = {},
 ): Promise<T> {
-  await waitForRateLimit();
-
   // Get access token using the token provider
   // In local mode, userId is undefined and ignored
   // In remote mode, userId comes from the request context
@@ -162,15 +169,45 @@ export async function fortnoxRequest<T>(
     responseType: options.responseType,
   };
 
-  try {
-    const response = await axios(config);
+  for (let retries = 0; ; retries++) {
+    await waitForRateLimit();
+    let response;
+    try {
+      response = await axios<T>(config);
+    } catch (error) {
+      if (
+        method === "GET" &&
+        retries < maxReadRetries &&
+        error instanceof AxiosError &&
+        error.response?.status === 429
+      ) {
+        const retryAfter = Object.entries(error.response.headers ?? {}).find(
+          ([name]) => name.toLowerCase() === "retry-after",
+        )?.[1];
+        const waitTime = retryDelayMs(retryAfter, retries);
+        if (waitTime <= maxRetryDelayMs) {
+          await delay(waitTime);
+          continue;
+        }
+      }
+      const apiError = handleApiError(error, endpoint);
+      if (
+        method !== "GET" &&
+        error instanceof AxiosError &&
+        (!error.response || error.response.status >= 500)
+      ) {
+        throw new Error(
+          `${apiError.message} Write outcome is unknown. Verify the record in Fortnox before retrying.`,
+          { cause: apiError },
+        );
+      }
+      throw apiError;
+    }
     const contentType = response.headers["content-type"];
     options.onResponseContentType?.(
       typeof contentType === "string" ? contentType : undefined,
     );
     return response.data;
-  } catch (error) {
-    throw handleApiError(error, endpoint);
   }
 }
 
@@ -372,6 +409,13 @@ export async function fetchAllPages<T, R>(
     if (items.length === 0) {
       hasMore = false;
     } else {
+      const remaining = maxResults - allItems.length;
+      if (items.length > remaining) {
+        allItems.push(...items.slice(0, remaining));
+        truncated = true;
+        truncationReason = `Reached maximum result limit (${maxResults} items). Use filters to narrow results.`;
+        break;
+      }
       allItems.push(...items);
 
       // Check if we've fetched all available items

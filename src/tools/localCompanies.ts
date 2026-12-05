@@ -1,6 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { runWithContext } from "../auth/context.js";
+import { getRequestContext, runWithContext } from "../auth/context.js";
 import {
   DEFAULT_ACCOUNT,
   readPersistedTokens,
@@ -12,7 +12,10 @@ import {
   resolveLocalAccount,
 } from "../services/localAccounts.js";
 
-export function registerLocalCompanyTools(server: McpServer): void {
+export function registerLocalCompanyTools(
+  server: McpServer,
+  canListAccount: (account: string) => boolean,
+): void {
   server.registerTool(
     "fortnox_list_companies",
     {
@@ -32,10 +35,12 @@ export function registerLocalCompanyTools(server: McpServer): void {
         {
           type: "text" as const,
           text: JSON.stringify({
-            accounts: listLocalAccounts().map((account) => ({
-              account,
-              company: readPersistedTokens(account)?.company ?? null,
-            })),
+            accounts: listLocalAccounts()
+              .filter(canListAccount)
+              .map((account) => ({
+                account,
+                company: readPersistedTokens(account)?.company ?? null,
+              })),
           }),
         },
       ],
@@ -123,9 +128,9 @@ export function enableLocalCompanyRouting(server: McpServer): void {
       async (params, extra) => {
         const { account, ...toolParams } = params;
         try {
-          const selectedAccount = resolveLocalAccount(
-            account as string | undefined,
-          );
+          const selectedAccount =
+            getRequestContext()?.account ??
+            resolveLocalAccount(account as string | undefined);
           const parsed = await originalSchema.parseAsync(toolParams);
           return await runWithContext({ account: selectedAccount }, () =>
             handler(parsed, extra),

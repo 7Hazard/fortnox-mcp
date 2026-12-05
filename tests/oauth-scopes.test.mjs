@@ -214,7 +214,21 @@ test("remote authorization rejects stale access and refresh tokens", async () =>
   assert.equal(await storage.get(userId), null);
 });
 
-test("remote MCP accepts large authenticated uploads after authorization", async () => {
+test("remote MCP enforces company tool policy and accepts explicitly allowed large uploads", async (context) => {
+  const originalPolicy = process.env.FORTNOX_TOOL_POLICY;
+  process.env.FORTNOX_TOOL_POLICY = JSON.stringify({
+    remote: {
+      42: {
+        tools: ["fortnox_call_api_operation", "fortnox_get_voucher"],
+        operations: ["ArchiveController_doCreate"],
+      },
+      43: { tools: ["fortnox_get_voucher"] },
+    },
+  });
+  context.after(() => {
+    if (originalPolicy === undefined) delete process.env.FORTNOX_TOOL_POLICY;
+    else process.env.FORTNOX_TOOL_POLICY = originalPolicy;
+  });
   const storage = new MemoryTokenStorage();
   const secret = "test-jwt-secret";
   const issuer = "https://example.test";
@@ -245,7 +259,16 @@ test("remote MCP accepts large authenticated uploads after authorization", async
   const url = `http://127.0.0.1:${server.address().port}/mcp/`;
   const originalAdapter = axios.defaults.adapter;
   let uploadedFile;
+  let databaseNumber = "43";
   axios.defaults.adapter = async (config) => {
+    if (config.url.endsWith("/3/companyinformation")) {
+      return {
+        data: { CompanyInformation: { DatabaseNumber: databaseNumber } },
+        status: 200,
+        headers: {},
+        config,
+      };
+    }
     uploadedFile = config.data.get("file");
     return {
       data: { ok: true },
@@ -263,6 +286,40 @@ test("remote MCP accepts large authenticated uploads after authorization", async
     });
     assert.equal(unauthorized.status, 401);
     await unauthorized.arrayBuffer();
+
+    const rpc = async (method, params) =>
+      (
+        await fetch(url, {
+          method: "POST",
+          headers: {
+            authorization: `Bearer ${token}`,
+            "content-type": "application/json",
+            accept: "application/json, text/event-stream",
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        })
+      ).json();
+    const list = await rpc("tools/list");
+    assert.deepEqual(
+      list.result.tools.map((tool) => tool.name),
+      ["fortnox_get_voucher"],
+    );
+    for (const name of [
+      "fortnox_create_voucher",
+      "fortnox_call_api_operation",
+    ]) {
+      const denied = await rpc("tools/call", {
+        name,
+        arguments: {
+          account: "42",
+          operation_id: "ArchiveController_doCreate",
+        },
+      });
+      assert.equal(denied.result.isError, true);
+      assert.match(denied.result.content[0].text, /policy denies/i);
+    }
+    assert.equal(uploadedFile, undefined);
+    databaseNumber = "42";
 
     const fileBytes = Buffer.alloc(5 * 1024 * 1024 + 1, 0xab);
     const response = await fetch(url, {

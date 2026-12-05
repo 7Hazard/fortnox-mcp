@@ -34,25 +34,8 @@ import { loadConfig, validateEnvironment, logConfig } from "./config.js";
 import { getStorageFromEnv } from "./auth/storage/index.js";
 import { runRemoteServer } from "./server/remote.js";
 import { ensureLocalAuth } from "./services/auth.js";
-import { registerCustomerTools } from "./tools/customers.js";
-import { registerInvoiceTools } from "./tools/invoices.js";
-import { registerSupplierTools } from "./tools/suppliers.js";
-import { registerAccountTools } from "./tools/accounts.js";
-import { registerVoucherTools } from "./tools/vouchers.js";
-import { registerCompanyTools } from "./tools/company.js";
-import { registerAnalyticsTools } from "./tools/analytics.js";
-import { registerSupplierInvoiceTools } from "./tools/supplierInvoices.js";
-import { registerOrderTools } from "./tools/orders.js";
-import { registerBIAnalyticsTools } from "./tools/biAnalytics.js";
-import { registerArticleTools } from "./tools/articles.js";
-import { registerInvoicePaymentTools } from "./tools/invoicePayments.js";
-import { registerSupplierInvoicePaymentTools } from "./tools/supplierInvoicePayments.js";
-import { registerProjectTools } from "./tools/projects.js";
-import { registerCostCenterTools } from "./tools/costCenters.js";
-import { registerContractTools } from "./tools/contracts.js";
-import { registerCurrencyTools } from "./tools/currencies.js";
-import { registerTermsOfPaymentTools } from "./tools/termsOfPayment.js";
-import { registerFortnoxApiTools } from "./tools/api.js";
+import { enableToolPolicy } from "./server/toolPolicy.js";
+import { registerFortnoxTools } from "./server/tools.js";
 import {
   enableLocalCompanyRouting,
   registerLocalCompanyTools,
@@ -65,27 +48,10 @@ function createMcpServer(allowLocalFileUploads = false): McpServer {
     version: "1.0.0",
   });
 
-  registerLocalCompanyTools(server);
+  const { canListLocalCompany } = enableToolPolicy(server);
+  registerLocalCompanyTools(server, canListLocalCompany);
   enableLocalCompanyRouting(server);
-  registerCustomerTools(server);
-  registerInvoiceTools(server);
-  registerSupplierTools(server);
-  registerSupplierInvoiceTools(server);
-  registerAccountTools(server);
-  registerVoucherTools(server);
-  registerCompanyTools(server);
-  registerAnalyticsTools(server);
-  registerOrderTools(server);
-  registerBIAnalyticsTools(server);
-  registerArticleTools(server);
-  registerInvoicePaymentTools(server);
-  registerSupplierInvoicePaymentTools(server);
-  registerProjectTools(server);
-  registerCostCenterTools(server);
-  registerContractTools(server);
-  registerCurrencyTools(server);
-  registerTermsOfPaymentTools(server);
-  registerFortnoxApiTools(server, { allowLocalFileUploads });
+  registerFortnoxTools(server, allowLocalFileUploads);
 
   return server;
 }
@@ -97,7 +63,6 @@ async function runStdio(): Promise<void> {
 }
 
 async function runLocalHTTP(): Promise<void> {
-  const server = createMcpServer();
   const app = express();
   app.use(express.json({ limit: Number.MAX_SAFE_INTEGER }));
 
@@ -112,6 +77,7 @@ async function runLocalHTTP(): Promise<void> {
 
   // MCP endpoint
   app.post("/mcp", async (req, res) => {
+    const server = createMcpServer();
     // Create new transport for each request (stateless)
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: undefined,

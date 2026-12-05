@@ -235,7 +235,16 @@ files: Fortnox refresh tokens are single-use.
 - `fortnox_create_voucher` - Create manual voucher
 - `fortnox_list_voucher_series` - List available voucher series
 - `fortnox_account_activity` - Get activity for a specific account
-- `fortnox_search_vouchers` - Search vouchers by description, account, or amount
+- `fortnox_search_vouchers` - Search voucher descriptions, optionally including accounting row descriptions
+
+Voucher details and searches exclude removed rows by default. Use `include_removed`
+to show history (with `include_rows` for searches). Account activity and totals
+always exclude removed rows. In account summaries, `debit_minus_credit` is debit
+less credit; the existing `net_change` remains credit less debit.
+
+Search and account activity return `attempted`, `succeeded`, `failed`, `complete`,
+and `missing_vouchers`. `truncated` reports a scan limit separately. An empty
+result with `complete: false` is not evidence that an entry is absent.
 - `fortnox_list_voucher_file_connections` - List linked voucher files
 - `fortnox_get_voucher_file_connection` - Get a voucher file connection
 - `fortnox_create_voucher_file_connection` - Connect a file to a voucher
@@ -368,6 +377,40 @@ npm run build
 
 ## Configuration
 
+### Tool Policy (Optional)
+
+Dedicated tools, including write tools, are available by default over stdio and
+HTTP, subject to Fortnox authorization. Set `FORTNOX_TOOL_POLICY` to a JSON
+string only to restrict tool access or explicitly enable admin tools. When
+configured, unlisted tools and companies are denied for both listing and calls.
+Example read-only policy:
+
+```json
+{
+  "local": {
+    "__default__": {
+      "tools": ["fortnox_list_companies", "fortnox_get_voucher", "fortnox_search_vouchers", "fortnox_account_activity"]
+    }
+  },
+  "remote": {
+    "42": { "tools": ["fortnox_get_voucher", "fortnox_search_vouchers"] }
+  }
+}
+```
+
+Use local account names in `local` and Fortnox database numbers in `remote`.
+Replace `42` with the intended company's database number. Explicitly grant
+`fortnox_connect_company` to an account only if the client should be able to
+connect or reconnect it. When multiple local companies are connected, listing
+shows the union of permitted tools; calls still require permission for the selected account.
+
+The generic `fortnox_call_api_operation` is off by default. In an admin policy,
+allow it in `tools` and add an `operations` array containing only the permitted
+OpenAPI operation IDs for that company. Catalogue lookup tools require separate
+tool grants. Using local file paths additionally requires `"local_files": true`
+for that account and is supported only over stdio. MCP policy is separate from
+Fortnox OAuth scopes and company module permissions.
+
 ### Environment Variables
 
 #### Local Mode (default)
@@ -471,7 +514,11 @@ Then connect to `http://localhost:3000/mcp`
 
 ## Rate Limiting
 
-The Fortnox API allows 25 requests per 5 seconds. This server includes automatic rate limiting to prevent exceeding this limit.
+The server queues Fortnox API requests at up to 25 attempts per 5 seconds per
+process. On HTTP 429, GET requests retry up to twice and honor `Retry-After`.
+If Fortnox requests a wait longer than 30 seconds, the server returns the error
+without retrying. Writes are never retried automatically. After a timeout or
+server error on a write, verify the record in Fortnox before retrying.
 
 ## Development
 

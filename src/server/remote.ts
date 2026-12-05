@@ -10,25 +10,9 @@ import {
   initializeTokenProvider,
 } from "../auth/index.js";
 import { runWithContext } from "../auth/context.js";
-import { registerCustomerTools } from "../tools/customers.js";
-import { registerInvoiceTools } from "../tools/invoices.js";
-import { registerSupplierTools } from "../tools/suppliers.js";
-import { registerSupplierInvoiceTools } from "../tools/supplierInvoices.js";
-import { registerAccountTools } from "../tools/accounts.js";
-import { registerVoucherTools } from "../tools/vouchers.js";
-import { registerCompanyTools } from "../tools/company.js";
-import { registerAnalyticsTools } from "../tools/analytics.js";
-import { registerOrderTools } from "../tools/orders.js";
-import { registerBIAnalyticsTools } from "../tools/biAnalytics.js";
-import { registerArticleTools } from "../tools/articles.js";
-import { registerInvoicePaymentTools } from "../tools/invoicePayments.js";
-import { registerSupplierInvoicePaymentTools } from "../tools/supplierInvoicePayments.js";
-import { registerProjectTools } from "../tools/projects.js";
-import { registerCostCenterTools } from "../tools/costCenters.js";
-import { registerContractTools } from "../tools/contracts.js";
-import { registerCurrencyTools } from "../tools/currencies.js";
-import { registerTermsOfPaymentTools } from "../tools/termsOfPayment.js";
-import { registerFortnoxApiTools } from "../tools/api.js";
+import { enableToolPolicy } from "./toolPolicy.js";
+import { registerFortnoxTools } from "./tools.js";
+import { fortnoxRequest } from "../services/api.js";
 import { ITokenStorage } from "../auth/storage/types.js";
 
 export interface RemoteServerOptions {
@@ -119,30 +103,17 @@ export function createRemoteServer(options: RemoteServerOptions): Express {
     }
   });
 
-  const mcpServer = new McpServer({
-    name: "fortnox-mcp-server",
-    version: "1.0.0",
-  });
-
-  registerCustomerTools(mcpServer);
-  registerInvoiceTools(mcpServer);
-  registerSupplierTools(mcpServer);
-  registerSupplierInvoiceTools(mcpServer);
-  registerAccountTools(mcpServer);
-  registerVoucherTools(mcpServer);
-  registerCompanyTools(mcpServer);
-  registerAnalyticsTools(mcpServer);
-  registerOrderTools(mcpServer);
-  registerBIAnalyticsTools(mcpServer);
-  registerArticleTools(mcpServer);
-  registerInvoicePaymentTools(mcpServer);
-  registerSupplierInvoicePaymentTools(mcpServer);
-  registerProjectTools(mcpServer);
-  registerCostCenterTools(mcpServer);
-  registerContractTools(mcpServer);
-  registerCurrencyTools(mcpServer);
-  registerTermsOfPaymentTools(mcpServer);
-  registerFortnoxApiTools(mcpServer);
+  async function remoteCompany() {
+    const response = await fortnoxRequest<{
+      CompanyInformation?: { DatabaseNumber?: string | number };
+    }>("/3/companyinformation");
+    const databaseNumber = String(
+      response.CompanyInformation?.DatabaseNumber ?? "",
+    ).trim();
+    if (!databaseNumber)
+      throw new Error("Could not verify the Fortnox company for tool policy.");
+    return databaseNumber;
+  }
 
   // Protected MCP endpoint
   app.post("/mcp", async (req: Request, res: Response) => {
@@ -153,6 +124,13 @@ export function createRemoteServer(options: RemoteServerOptions): Express {
         res.status(401).json({ error: "No user context" });
         return;
       }
+
+      const mcpServer = new McpServer({
+        name: "fortnox-mcp-server",
+        version: "1.0.0",
+      });
+      enableToolPolicy(mcpServer, remoteCompany);
+      registerFortnoxTools(mcpServer);
 
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: undefined,
