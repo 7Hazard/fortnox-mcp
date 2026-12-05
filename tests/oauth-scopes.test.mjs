@@ -107,6 +107,66 @@ test("local authorization rejects tokens missing a required scope without deleti
   assert.deepEqual(JSON.parse(readFileSync(tokenFile, "utf8")), tokens);
 });
 
+test("local refresh recovers after a temporary Fortnox error", async (context) => {
+  const scope = FORTNOX_SCOPES.join(" ");
+  const account = "refresh-retry";
+  const tokenDirectory = join(temporaryHome, ".fortnox-mcp");
+  const tokenFile = join(tokenDirectory, `tokens-${account}.json`);
+  mkdirSync(tokenDirectory, { recursive: true });
+  writeFileSync(tokenFile, JSON.stringify({ refreshToken: "original", scope }));
+  const provider = new EnvVarTokenProvider(account, false);
+  const post = context.mock.method(axios, "post", async (_url, body) => {
+    assert.equal(body.get("refresh_token"), "original");
+    if (post.mock.callCount() === 0) {
+      const error = new axios.AxiosError("Service unavailable");
+      error.response = { status: 503 };
+      throw error;
+    }
+    return {
+      data: {
+        access_token: "renewed-access",
+        refresh_token: "rotated-refresh",
+        expires_in: 3600,
+        scope,
+      },
+    };
+  });
+
+  await assert.rejects(provider.getAccessToken(), { name: "Error" });
+  assert.equal(provider.isAuthenticated(), true);
+  assert.equal(await provider.getAccessToken(), "renewed-access");
+  assert.equal(
+    JSON.parse(readFileSync(tokenFile, "utf8")).refreshToken,
+    "rotated-refresh",
+  );
+  assert.equal(post.mock.callCount(), 2);
+});
+
+test("local refresh requires reconnect when Fortnox rejects the grant", async (context) => {
+  const account = "refresh-rejected";
+  const tokenDirectory = join(temporaryHome, ".fortnox-mcp");
+  const tokenFile = join(tokenDirectory, `tokens-${account}.json`);
+  mkdirSync(tokenDirectory, { recursive: true });
+  const tokens = { refreshToken: "revoked", scope: FORTNOX_SCOPES.join(" ") };
+  writeFileSync(tokenFile, JSON.stringify(tokens));
+  const provider = new EnvVarTokenProvider(account, false);
+  const post = context.mock.method(axios, "post", async () => {
+    const error = new axios.AxiosError("Bad request");
+    error.response = { status: 400, data: { error: "invalid_grant" } };
+    throw error;
+  });
+
+  await assert.rejects(provider.getAccessToken(), {
+    name: "AuthRequiredError",
+  });
+  assert.equal(provider.isAuthenticated(), false);
+  await assert.rejects(provider.getAccessToken(), {
+    name: "AuthRequiredError",
+  });
+  assert.equal(post.mock.callCount(), 1);
+  assert.deepEqual(JSON.parse(readFileSync(tokenFile, "utf8")), tokens);
+});
+
 test("remote authorization rejects stale access and refresh tokens", async () => {
   const storage = new MemoryTokenStorage();
   const secret = "test-jwt-secret";

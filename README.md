@@ -99,8 +99,9 @@ app credentials:
    the account parameter is optional.
 
 The original local account is named `__default__` unless `FORTNOX_ACCOUNT` was
-configured. Existing token files are retained. For a company requiring renewed
-authorization, call `fortnox_connect_company` with its account name and
+configured. Access tokens refresh automatically. After a temporary refresh
+failure, retry the tool call. If Fortnox rejects the refresh token or the
+required scopes change, call `fortnox_connect_company` with its account name and
 `reconnect: true`. Reconnection checks the company identity when previously
 recorded; verify the returned details, especially for older tokens without saved
 company details. Do not run multiple server instances against the same token

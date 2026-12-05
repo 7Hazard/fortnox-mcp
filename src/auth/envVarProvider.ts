@@ -191,11 +191,20 @@ export class EnvVarTokenProvider implements ITokenProvider {
       this.storeTokens(response.data);
       return this.tokens!.accessToken;
     } catch (error) {
-      this.tokens = null;
-      throw new AuthRequiredError(
-        undefined,
-        this.handleAuthError(error, "Failed to refresh access token").message,
+      if (error instanceof AuthRequiredError) throw error;
+
+      const refreshError = this.handleAuthError(
+        error,
+        "Failed to refresh access token",
       );
+      if (
+        error instanceof AxiosError &&
+        error.response?.data?.error === "invalid_grant"
+      ) {
+        this.tokens = null;
+        throw new AuthRequiredError(this.account, refreshError.message);
+      }
+      throw refreshError;
     }
   }
 
@@ -234,10 +243,7 @@ export class EnvVarTokenProvider implements ITokenProvider {
       if (status === 400) {
         const errorDesc =
           data?.error_description || data?.error || "Bad request";
-        return new Error(
-          `${context}: ${errorDesc}. The refresh token may be expired or revoked. ` +
-            `Please re-authorize the application.`,
-        );
+        return new Error(`${context}: ${errorDesc}`);
       }
       return new Error(
         `${context}: API error ${status} - ${JSON.stringify(data)}`,
