@@ -228,6 +228,23 @@ files: Fortnox refresh tokens are single-use.
 - `fortnox_update_account` - Update account
 - `fortnox_delete_account` - Delete account
 
+### Ledger and Bank Reconciliation
+
+- `fortnox_list_ledger_entries` lists active rows for an account, financial year,
+  and inclusive date range. Series and absolute amount filters are optional.
+- `fortnox_get_account_balance_as_of` adds movement through the inclusive cutoff
+  to the opening balance. `balance_ore` is `null` when coverage is incomplete or
+  Fortnox does not confirm the opening balance for the requested financial year.
+- `fortnox_reconcile_bank_export` compares normalized bank rows (`reference`,
+  `date`, `amount_ore`) and bank opening and closing balances to the ledger within
+  one financial year. Exact amounts, date differences, and same-day two-row
+  splits are candidates only. The tool never confirms a match in Fortnox or posts
+  a voucher.
+
+Amounts are integer ore; ledger movement is debit minus credit. Check
+`coverage.complete` before inferring absence. The ledger reads voucher details;
+neither sublist row completeness nor SIE equivalence has been verified live.
+
 ### Voucher Management
 
 - `fortnox_list_vouchers` - List vouchers (journal entries)

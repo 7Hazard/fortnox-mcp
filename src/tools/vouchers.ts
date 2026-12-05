@@ -1,4 +1,5 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
 import { fortnoxRequest, fetchAllPages } from "../services/api.js";
 import { ResponseFormat, FETCH_ALL_DELAY_MS } from "../constants.js";
 import {
@@ -93,7 +94,9 @@ async function fetchVoucherDetails(
           undefined,
           { financialyear: financialYear },
         );
-        return Array.isArray(detail.Voucher?.VoucherRows)
+        return Array.isArray(detail.Voucher?.VoucherRows) &&
+          detail.Voucher.VoucherSeries === voucher.VoucherSeries &&
+          detail.Voucher.VoucherNumber === voucher.VoucherNumber
           ? detail.Voucher
           : null;
       } catch {
@@ -130,6 +133,254 @@ function coverageWarning(coverage: ReturnType<typeof scanCoverage>) {
   return `**Incomplete scan**: ${coverage.succeeded} of ${coverage.attempted} checked. ${coverage.failed ? `Missing details: ${coverage.missing_vouchers.map((voucher) => `${voucher.voucher_series}${voucher.voucher_number}`).join(", ")}. ` : ""}Do not infer that an entry is absent.`;
 }
 
+const ledgerAccountSchema = z.object({
+  account_number: z.number().int().min(1000).max(9999),
+  financial_year_id: z.number().int().positive(),
+  max_vouchers: z.number().int().min(1).max(5000).default(500),
+});
+
+const ledgerRangeSchema = ledgerAccountSchema.extend({
+  from_date: z.string().date(),
+  to_date: z.string().date(),
+  voucher_series: z.string().min(1).optional(),
+  min_amount_ore: z.number().int().nonnegative().safe().optional(),
+  max_amount_ore: z.number().int().nonnegative().safe().optional(),
+});
+
+function toOre(amount: number) {
+  const ore = Math.round(amount * 100);
+  if (!Number.isSafeInteger(ore) || ore / 100 !== amount) {
+    throw new Error(
+      "Expected a monetary amount with at most two decimal places.",
+    );
+  }
+  return ore;
+}
+
+async function readLedger(params: z.infer<typeof ledgerRangeSchema>) {
+  if (params.from_date > params.to_date)
+    throw new Error("from_date must not follow to_date.");
+  if ((params.min_amount_ore ?? 0) > (params.max_amount_ore ?? Infinity)) {
+    throw new Error("min_amount_ore must not exceed max_amount_ore.");
+  }
+  const result = await fetchAllPages<
+    FortnoxVoucherListItem,
+    VoucherListResponse
+  >(
+    "/3/vouchers",
+    {
+      financialyear: params.financial_year_id,
+      fromdate: params.from_date,
+      todate: params.to_date,
+      voucherseries: params.voucher_series,
+    },
+    (response) => response.Vouchers,
+    (response) => {
+      const total = response.MetaInformation?.["@TotalResources"];
+      if (total === undefined || !Number.isSafeInteger(total) || total < 0) {
+        throw new Error("Fortnox did not return a reliable voucher total.");
+      }
+      return total;
+    },
+    { maxResults: params.max_vouchers },
+  );
+  const missing: MissingVoucher[] = [];
+  const entries = [];
+  const seen = new Set<string>();
+  for (let offset = 0; offset < result.items.length; offset += 20) {
+    const details = await fetchVoucherDetails(
+      result.items.slice(offset, offset + 20),
+      params.financial_year_id,
+      missing,
+    );
+    for (const voucher of details) {
+      const key = `${voucher.VoucherSeries}/${voucher.VoucherNumber}`;
+      if (
+        seen.has(key) ||
+        !z.string().date().safeParse(voucher.TransactionDate).success ||
+        voucher.Year !== params.financial_year_id
+      ) {
+        missing.push({
+          voucher_series: voucher.VoucherSeries,
+          voucher_number: voucher.VoucherNumber,
+        });
+        continue;
+      }
+      seen.add(key);
+      if (
+        voucher.TransactionDate < params.from_date ||
+        voucher.TransactionDate > params.to_date
+      )
+        continue;
+      if (
+        params.voucher_series &&
+        voucher.VoucherSeries !== params.voucher_series
+      )
+        continue;
+      for (const [rowIndex, row] of (voucher.VoucherRows ?? []).entries()) {
+        if (row.Removed === true || row.Account !== params.account_number)
+          continue;
+        const debit_ore = toOre(row.Debit ?? 0);
+        const credit_ore = toOre(row.Credit ?? 0);
+        const amount_ore = debit_ore - credit_ore;
+        if (
+          Math.abs(amount_ore) < (params.min_amount_ore ?? 0) ||
+          Math.abs(amount_ore) > (params.max_amount_ore ?? Infinity)
+        )
+          continue;
+        entries.push({
+          voucher_ref: {
+            series: voucher.VoucherSeries,
+            number: voucher.VoucherNumber,
+            financial_year_id: params.financial_year_id,
+          },
+          row_number: rowIndex + 1,
+          date: voucher.TransactionDate,
+          description: row.Description ?? voucher.Description,
+          debit_ore,
+          credit_ore,
+          amount_ore,
+        });
+      }
+    }
+  }
+  entries.sort(
+    (left, right) =>
+      left.date.localeCompare(right.date) ||
+      left.voucher_ref.series.localeCompare(right.voucher_ref.series) ||
+      left.voucher_ref.number - right.voucher_ref.number ||
+      left.row_number - right.row_number,
+  );
+  const coverage = scanCoverage(
+    result.items.length,
+    missing,
+    result.total,
+    result.truncated || result.total !== result.items.length,
+  );
+  return {
+    entries,
+    coverage,
+    scanned_movement_ore: entries.reduce(
+      (sum, entry) => sum + entry.amount_ore,
+      0,
+    ),
+  };
+}
+
+async function readLedgerBalance(
+  params: z.infer<typeof ledgerAccountSchema> & { as_of: string },
+) {
+  const years = await fortnoxRequest<{
+    FinancialYears: { Id: number; FromDate: string; ToDate: string }[];
+  }>("/3/financialyears");
+  const year = years.FinancialYears.find(
+    (item) => item.Id === params.financial_year_id,
+  );
+  if (!year || params.as_of < year.FromDate || params.as_of > year.ToDate) {
+    throw new Error("as_of must fall within the selected financial year.");
+  }
+  const accounts = await fortnoxRequest<{
+    Accounts: {
+      Number: number;
+      Year?: number;
+      BalanceBroughtForward?: number;
+    }[];
+  }>("/3/accounts", "GET", undefined, {
+    financialyear: params.financial_year_id,
+    fromaccount: params.account_number,
+    toaccount: params.account_number,
+  });
+  const account = accounts.Accounts.find(
+    (item) => item.Number === params.account_number,
+  );
+  const opening_balance_ore =
+    account?.Year === params.financial_year_id &&
+    typeof account.BalanceBroughtForward === "number"
+      ? toOre(account.BalanceBroughtForward)
+      : null;
+  const ledger = await readLedger({
+    ...params,
+    from_date: year.FromDate,
+    to_date: params.as_of,
+  });
+  return { opening_balance_ore, year_start: year.FromDate, ...ledger };
+}
+
+function compareBankEntries(
+  bankRows: { reference: string; date: string; amount_ore: number }[],
+  entries: Awaited<ReturnType<typeof readLedger>>["entries"],
+  complete: boolean,
+) {
+  const byAmount = new Map<number, typeof entries>();
+  const byDate = new Map<string, typeof entries>();
+  for (const entry of entries) {
+    if (!byAmount.has(entry.amount_ore)) byAmount.set(entry.amount_ore, []);
+    byAmount.get(entry.amount_ore)?.push(entry);
+    if (!byDate.has(entry.date)) byDate.set(entry.date, []);
+    byDate.get(entry.date)?.push(entry);
+  }
+  const matches = bankRows.map((row) => {
+    const sameAmount = byAmount.get(row.amount_ore) ?? [];
+    const sameDate = sameAmount.filter((entry) => entry.date === row.date);
+    const candidates = sameDate.length ? sameDate : sameAmount;
+    const splitCandidates = [];
+    const dateEntries = byDate.get(row.date) ?? [];
+    const splitSearchComplete = dateEntries.length <= 100;
+    if (splitSearchComplete) {
+      for (const [index, first] of dateEntries.entries()) {
+        if (Math.sign(first.amount_ore) !== Math.sign(row.amount_ore)) continue;
+        for (const second of dateEntries.slice(index + 1)) {
+          if (
+            Math.sign(second.amount_ore) === Math.sign(row.amount_ore) &&
+            first.amount_ore + second.amount_ore === row.amount_ore
+          ) {
+            splitCandidates.push([first, second]);
+          }
+        }
+      }
+    }
+    return {
+      ...row,
+      candidates,
+      split_candidates: splitCandidates,
+      split_search_complete: splitSearchComplete,
+    };
+  });
+  const uses = new Map<(typeof entries)[number], number>();
+  for (const match of matches) {
+    for (const entry of new Set([
+      ...match.candidates,
+      ...match.split_candidates.flat(),
+    ])) {
+      uses.set(entry, (uses.get(entry) ?? 0) + 1);
+    }
+  }
+  return {
+    bank_rows: matches.map((match) => {
+      const candidateCount =
+        match.candidates.length + match.split_candidates.length;
+      const shared = [
+        ...match.candidates,
+        ...match.split_candidates.flat(),
+      ].some((entry) => (uses.get(entry) ?? 0) > 1);
+      const status =
+        !complete || !match.split_search_complete
+          ? "inconclusive"
+          : shared || candidateCount > 1
+            ? "ambiguous"
+            : match.split_candidates.length
+              ? "possible_split"
+              : match.candidates.length
+                ? match.candidates[0].date === match.date
+                  ? "unverified_match"
+                  : "date_difference"
+                : "no_ledger_candidate";
+      return { ...match, status };
+    }),
+    ledger_without_candidate: entries.filter((entry) => !uses.has(entry)),
+  };
+}
+
 interface FortnoxVoucherSeries {
   Code: string;
   Description: string;
@@ -145,6 +396,165 @@ interface VoucherSeriesListResponse {
  * Register all voucher-related tools
  */
 export function registerVoucherTools(server: McpServer): void {
+  server.registerTool(
+    "fortnox_reconcile_bank_export",
+    {
+      description:
+        "Compare normalized bank export rows to posted ledger rows without making changes. Exact amounts and same-date two-row splits are candidates, not verified bank matches. Amounts are signed integer ore.",
+      inputSchema: ledgerAccountSchema.extend({
+        from_date: z.string().date(),
+        to_date: z.string().date(),
+        bank_opening_ore: z.number().int().safe(),
+        bank_closing_ore: z.number().int().safe(),
+        bank_rows: z
+          .array(
+            z.object({
+              reference: z.string().min(1),
+              date: z.string().date(),
+              amount_ore: z.number().int().safe(),
+            }),
+          )
+          .max(500),
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (params) => {
+      try {
+        if (
+          params.from_date > params.to_date ||
+          params.bank_rows.some(
+            (row) =>
+              row.date < params.from_date ||
+              row.date > params.to_date ||
+              row.amount_ore === 0,
+          )
+        ) {
+          throw new Error(
+            "Bank rows must have a nonzero amount and fall within the ordered date range.",
+          );
+        }
+        const ledger = await readLedgerBalance({
+          ...params,
+          as_of: params.to_date,
+        });
+        if (params.from_date < ledger.year_start)
+          throw new Error(
+            "The date range must be within one selected financial year.",
+          );
+        const entries = ledger.entries.filter(
+          (entry) => entry.date >= params.from_date,
+        );
+        const before = ledger.entries
+          .filter((entry) => entry.date < params.from_date)
+          .reduce((sum, entry) => sum + entry.amount_ore, 0);
+        const ledger_opening_ore =
+          ledger.coverage.complete && ledger.opening_balance_ore !== null
+            ? ledger.opening_balance_ore + before
+            : null;
+        const ledger_closing_ore =
+          ledger_opening_ore === null
+            ? null
+            : ledger_opening_ore - before + ledger.scanned_movement_ore;
+        const bank_movement_ore = params.bank_rows.reduce(
+          (sum, row) => sum + row.amount_ore,
+          0,
+        );
+        const result = {
+          bank_opening_ore: params.bank_opening_ore,
+          bank_closing_ore: params.bank_closing_ore,
+          bank_movement_ore,
+          bank_export_difference_ore:
+            params.bank_closing_ore -
+            params.bank_opening_ore -
+            bank_movement_ore,
+          ledger_opening_ore,
+          ledger_closing_ore,
+          opening_difference_ore:
+            ledger_opening_ore === null
+              ? null
+              : params.bank_opening_ore - ledger_opening_ore,
+          closing_difference_ore:
+            ledger_closing_ore === null
+              ? null
+              : params.bank_closing_ore - ledger_closing_ore,
+          coverage: ledger.coverage,
+          ...compareBankEntries(
+            params.bank_rows,
+            entries,
+            ledger.coverage.complete,
+          ),
+        };
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
+  server.registerTool(
+    "fortnox_list_ledger_entries",
+    {
+      description:
+        "List active ledger rows for an account and financial year. Amounts are integer ore; signed amounts are debit minus credit. Check coverage before inferring absence.",
+      inputSchema: ledgerRangeSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (params) => {
+      try {
+        const result = {
+          account_number: params.account_number,
+          ...(await readLedger(params)),
+        };
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
+  server.registerTool(
+    "fortnox_get_account_balance_as_of",
+    {
+      description:
+        "Calculate an account balance through an inclusive date in the selected financial year. Returns no definitive balance if opening balance or full voucher coverage is unavailable.",
+      inputSchema: ledgerAccountSchema.extend({ as_of: z.string().date() }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (params) => {
+      try {
+        const { opening_balance_ore, scanned_movement_ore, coverage } =
+          await readLedgerBalance(params);
+        const result = {
+          account_number: params.account_number,
+          financial_year_id: params.financial_year_id,
+          as_of: params.as_of,
+          opening_balance_ore,
+          scanned_movement_ore,
+          coverage,
+          balance_ore:
+            coverage.complete && opening_balance_ore !== null
+              ? opening_balance_ore + scanned_movement_ore
+              : null,
+        };
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
   // List vouchers
   server.registerTool(
     "fortnox_list_vouchers",

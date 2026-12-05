@@ -127,6 +127,109 @@ test("voucher tools exclude removed rows and report missing details", async (con
   }
 });
 
+test("ledger balances and bank candidates preserve coverage and exact cents", async (context) => {
+  const originalAdapter = axios.defaults.adapter;
+  context.after(() => {
+    axios.defaults.adapter = originalAdapter;
+  });
+  let incomplete = false;
+  let accountYear = 4;
+  const voucher = {
+    Year: 4,
+    VoucherSeries: "A",
+    VoucherNumber: 10,
+    TransactionDate: "2026-12-01",
+    VoucherRows: [
+      { Account: 1930, Debit: 10.01 },
+      { Account: 1930, Debit: 0.02 },
+      { Account: 1930, Credit: 2 },
+      { Account: 1930, Credit: 100, Removed: true },
+    ],
+  };
+  axios.defaults.adapter = async (config) => {
+    assert.equal(config.method, "get");
+    let data;
+    if (config.url.endsWith("/financialyears")) {
+      data = {
+        FinancialYears: [
+          { Id: 4, FromDate: "2026-01-01", ToDate: "2026-12-31" },
+        ],
+      };
+    } else {
+      assert.equal(config.params.financialyear, 4);
+      if (config.url.endsWith("/accounts")) {
+        data = {
+          Accounts: [
+            { Number: 1930, Year: accountYear, BalanceBroughtForward: 100 },
+          ],
+        };
+      } else if (config.url.endsWith("/vouchers")) {
+        data = {
+          Vouchers: [voucher],
+          MetaInformation: { "@TotalResources": 1 },
+        };
+      } else {
+        assert.ok(config.url.endsWith("/vouchers/A/10"));
+        if (incomplete) throw new Error("Missing voucher detail");
+        data = { Voucher: voucher };
+      }
+    }
+    return { status: 200, headers: {}, config, data };
+  };
+  const server = new McpServer({ name: "ledger-test", version: "1.0.0" });
+  registerVoucherTools(server);
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  context.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const call = async (name, args) => {
+    const result = await client.callTool({
+      name,
+      arguments: { account_number: 1930, financial_year_id: 4, ...args },
+    });
+    assert.equal(result.isError, undefined, result.content[0].text);
+    return result.structuredContent;
+  };
+  const asOf = () =>
+    call("fortnox_get_account_balance_as_of", { as_of: "2026-12-02" });
+  assert.equal((await asOf()).balance_ore, 10803);
+  const range = { from_date: "2026-12-01", to_date: "2026-12-02" };
+  const listing = await call("fortnox_list_ledger_entries", {
+    ...range,
+    voucher_series: "A",
+    min_amount_ore: 200,
+  });
+  assert.deepEqual(
+    listing.entries.map((entry) => entry.amount_ore),
+    [1001, -200],
+  );
+  const reconciliation = await call("fortnox_reconcile_bank_export", {
+    ...range,
+    bank_opening_ore: 10000,
+    bank_closing_ore: 10803,
+    bank_rows: [
+      { reference: "deposit", date: "2026-12-01", amount_ore: 1003 },
+      { reference: "withdrawal", date: "2026-12-02", amount_ore: -200 },
+    ],
+  });
+  assert.equal(reconciliation.closing_difference_ore, 0);
+  assert.deepEqual(
+    reconciliation.bank_rows.map((row) => row.status),
+    ["possible_split", "date_difference"],
+  );
+  accountYear = 5;
+  assert.equal((await asOf()).balance_ore, null);
+  incomplete = true;
+  const partial = await asOf();
+  assert.equal(partial.coverage.complete, false);
+  assert.equal(partial.balance_ore, null);
+});
+
 test("local MCP policy hides and blocks writes and requires separate operation grants", async (context) => {
   const oldPolicy = process.env.FORTNOX_TOOL_POLICY;
   context.after(() => {
