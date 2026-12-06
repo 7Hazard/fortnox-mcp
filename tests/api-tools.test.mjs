@@ -13,6 +13,7 @@ import { enableLocalCompanyRouting } from "../dist/tools/localCompanies.js";
 import { enableToolPolicy } from "../dist/server/toolPolicy.js";
 import { registerVoucherTools } from "../dist/tools/vouchers.js";
 import { registerInvoiceTools } from "../dist/tools/invoices.js";
+import { registerCompanyTools } from "../dist/tools/company.js";
 
 const tools = new Map();
 registerFortnoxApiTools({
@@ -34,6 +35,7 @@ initializeTokenProvider({
 });
 
 test("voucher tools exclude removed rows and report missing details", async (context) => {
+  const requests = [];
   const voucher = {
     VoucherSeries: "A",
     VoucherNumber: 86,
@@ -61,6 +63,18 @@ test("voucher tools exclude removed rows and report missing details", async (con
     axios.defaults.adapter = originalAdapter;
   });
   axios.defaults.adapter = async (config) => {
+    requests.push(config);
+    if (config.url.endsWith("/financialyears"))
+      return {
+        status: 200,
+        headers: {},
+        config,
+        data: {
+          FinancialYears: [
+            { Id: 4, FromDate: "2026-07-01", ToDate: "2027-06-30" },
+          ],
+        },
+      };
     if (config.url.endsWith("/A/80")) throw new Error("Unavailable");
     const data = config.url.endsWith("/A/86")
       ? { Voucher: voucher }
@@ -72,6 +86,7 @@ test("voucher tools exclude removed rows and report missing details", async (con
   };
   const server = new McpServer({ name: "voucher-test", version: "1.0.0" });
   registerVoucherTools(server);
+  registerCompanyTools(server);
   const client = new Client({ name: "test-client", version: "1.0.0" });
   const [clientTransport, serverTransport] =
     InMemoryTransport.createLinkedPair();
@@ -93,6 +108,41 @@ test("voucher tools exclude removed rows and report missing details", async (con
     });
   assert.equal((await get(false)).structuredContent.rows.length, 1);
   assert.equal((await get(true)).structuredContent.rows[1].removed, true);
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  const financialYear = await call("fortnox_get_financial_year_for_date", {
+    date: "2027-06-30",
+  });
+  assert.equal(financialYear.structuredContent.financial_year_id, 4);
+  assert.equal(
+    (await call("fortnox_get_financial_year_for_date", { date: "2027-07-01" }))
+      .structuredContent.error.code,
+    "NOT_FOUND",
+  );
+  const listed = await call("fortnox_list_vouchers", { financial_year_id: 4 });
+  assert.equal(requests.at(-1).params.financialyear, 4);
+  assert.equal(
+    listed.structuredContent.pagination.count,
+    listed.structuredContent.count,
+  );
+  assert.deepEqual(listed.structuredContent.vouchers[0].voucher_ref, {
+    series: "A",
+    number: 86,
+    financial_year_id: 4,
+  });
+  const beforeConflicts = requests.length;
+  for (const args of [
+    { financial_year: 3, financial_year_id: 4 },
+    { period: "this_month", from_date: "2026-12-01" },
+    { from_date: "2026-12-02", to_date: "2026-12-01" },
+    { from_date: "2026-02-30" },
+  ]) {
+    const conflict = await call("fortnox_search_vouchers", {
+      search_text: "bank",
+      ...args,
+    });
+    assert.equal(conflict.structuredContent.error.code, "INVALID_REQUEST");
+  }
+  assert.equal(requests.length, beforeConflicts);
   const activity = await client.callTool({
     name: "fortnox_account_activity",
     arguments: {
@@ -104,6 +154,10 @@ test("voucher tools exclude removed rows and report missing details", async (con
   });
   assert.equal(activity.structuredContent.summary[0].total_credit, 0);
   assert.equal(activity.structuredContent.summary[0].debit_minus_credit, 100);
+  assert.equal(
+    activity.structuredContent.transactions[0].voucher_ref.financial_year_id,
+    4,
+  );
   for (const include_removed of [false, true]) {
     const result = await client.callTool({
       name: "fortnox_search_vouchers",
@@ -117,6 +171,8 @@ test("voucher tools exclude removed rows and report missing details", async (con
     const output = result.structuredContent;
     assert.equal(output.matching_count, include_removed ? 1 : 0);
     assert.equal(output.complete, false);
+    assert.equal(output.coverage.complete, false);
+    assert.equal(output.warnings.length, 1);
     assert.equal(output.truncated, false);
     assert.equal(output.attempted, 2);
     assert.equal(output.succeeded, 1);

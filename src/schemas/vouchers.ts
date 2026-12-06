@@ -6,6 +6,21 @@ import {
 } from "../constants.js";
 import { DatePeriodEnum } from "./invoices.js";
 
+const financialYearFilters = {
+  financial_year_id: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Fortnox internal financial year ID, not a calendar year."),
+  financial_year: z
+    .number()
+    .int()
+    .positive()
+    .optional()
+    .describe("Legacy alias for financial_year_id."),
+};
+
 /**
  * Voucher row schema for creating vouchers
  */
@@ -66,13 +81,7 @@ export const ListVouchersSchema = z
       .max(2)
       .optional()
       .describe("Filter by voucher series (e.g., 'A', 'B')"),
-    financial_year: z
-      .number()
-      .int()
-      .optional()
-      .describe(
-        "Fortnox financial year ID (1, 2, 3...). NOT calendar year. Use fortnox_list_financial_years to find the correct ID.",
-      ),
+    ...financialYearFilters,
     from_date: z
       .string()
       .regex(/^\d{4}-\d{2}-\d{2}$/, "Date must be in YYYY-MM-DD format")
@@ -113,13 +122,7 @@ export const GetVoucherSchema = z
       .int()
       .min(1)
       .describe("Voucher number within the series"),
-    financial_year: z
-      .number()
-      .int()
-      .optional()
-      .describe(
-        "Fortnox financial year ID (1, 2, 3...). NOT calendar year. Use fortnox_list_financial_years to find the correct ID.",
-      ),
+    ...financialYearFilters,
     response_format: z
       .nativeEnum(ResponseFormat)
       .default(ResponseFormat.MARKDOWN)
@@ -212,15 +215,9 @@ export const AccountActivitySchema = z
       })
       .optional()
       .describe("Account number range (e.g., 3000-3999 for revenue accounts)"),
-    financial_year: z
-      .number()
-      .int()
-      .optional()
-      .describe(
-        "Fortnox financial year ID (1, 2, 3...). NOT calendar year. Use fortnox_list_financial_years to find the correct ID.",
-      ),
+    ...financialYearFilters,
     period: DatePeriodEnum.optional().describe(
-      "Convenience date period filter (e.g., 'this_month', 'last_quarter'). Overrides from_date/to_date.",
+      "Convenience date period filter. Do not combine with from_date or to_date.",
     ),
     from_date: z
       .string()
@@ -283,15 +280,9 @@ export const SearchVouchersSchema = z
       .min(2)
       .max(100)
       .describe("Text to search for in voucher descriptions (min 2 chars)"),
-    financial_year: z
-      .number()
-      .int()
-      .optional()
-      .describe(
-        "Fortnox financial year ID (1, 2, 3...). NOT calendar year. Use fortnox_list_financial_years to find the correct ID.",
-      ),
+    ...financialYearFilters,
     period: DatePeriodEnum.optional().describe(
-      "Convenience date period filter (e.g., 'this_month', 'last_quarter'). Overrides from_date/to_date.",
+      "Convenience date period filter. Do not combine with from_date or to_date.",
     ),
     from_date: z
       .string()

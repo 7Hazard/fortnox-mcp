@@ -260,6 +260,15 @@ neither sublist row completeness nor SIE equivalence has been verified live.
 
 ### Voucher Management
 
+Use `fortnox_get_financial_year_for_date` to resolve a date to Fortnox's internal
+`financial_year_id`. Voucher reads still accept the legacy `financial_year`
+alias, but reject conflicting IDs, reversed date ranges, and `period` combined
+with explicit dates. Voucher references use `series`, `number`, and
+`financial_year_id` when known. List results expose `pagination`; scan results
+expose `coverage` and `warnings`. Existing flat fields remain available.
+Fields ending in `_ore` are integer cents; existing `debit` and `credit` fields
+remain in kronor.
+
 `fortnox_preview_voucher` checks the draft's date, row amounts, exact balance in
 ore, and locked period without posting. `fortnox_get_locked_period` returns the
 inclusive lock date independently. Account and series availability are checked

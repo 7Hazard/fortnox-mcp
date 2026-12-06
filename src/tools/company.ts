@@ -1,20 +1,27 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { fortnoxRequest } from "../services/api.js";
+import { FortnoxError } from "../services/errors.js";
 import { ResponseFormat } from "../constants.js";
 import {
   buildToolResponse,
   buildErrorResponse,
-  formatDetailMarkdown
+  formatDetailMarkdown,
 } from "../services/formatters.js";
-import { ListFinancialYearsSchema, type ListFinancialYearsInput } from "../schemas/projects.js";
+import {
+  ListFinancialYearsSchema,
+  type ListFinancialYearsInput,
+} from "../schemas/projects.js";
 
 // Response format schema
-const CompanyInfoSchema = z.object({
-  response_format: z.nativeEnum(ResponseFormat)
-    .default(ResponseFormat.MARKDOWN)
-    .describe("Output format: 'markdown' or 'json'")
-}).strict();
+const CompanyInfoSchema = z
+  .object({
+    response_format: z
+      .nativeEnum(ResponseFormat)
+      .default(ResponseFormat.MARKDOWN)
+      .describe("Output format: 'markdown' or 'json'"),
+  })
+  .strict();
 
 type CompanyInfoInput = z.infer<typeof CompanyInfoSchema>;
 
@@ -61,6 +68,46 @@ interface FinancialYearsResponse {
  * Register company information tools
  */
 export function registerCompanyTools(server: McpServer): void {
+  server.registerTool(
+    "fortnox_get_financial_year_for_date",
+    {
+      description:
+        "Look up the Fortnox internal financial year ID containing a date.",
+      inputSchema: z.object({ date: z.string().date() }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async ({ date }) => {
+      try {
+        const response =
+          await fortnoxRequest<FinancialYearsResponse>("/3/financialyears");
+        const matches = response.FinancialYears.filter(
+          (year) => year.FromDate <= date && date <= year.ToDate,
+        );
+        if (matches.length !== 1) {
+          throw new FortnoxError(
+            "Date must match exactly one configured financial year.",
+            matches.length ? "INVALID_REQUEST" : "NOT_FOUND",
+            "Check the financial year dates in Fortnox.",
+          );
+        }
+        const year = matches[0];
+        const result = {
+          date,
+          financial_year_id: year.Id,
+          from_date: year.FromDate,
+          to_date: year.ToDate,
+        };
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
   // Get company information
   server.registerTool(
     "fortnox_get_company_info",
@@ -80,12 +127,14 @@ Returns:
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: CompanyInfoInput) => {
       try {
-        const response = await fortnoxRequest<CompanyInfoResponse>("/3/companyinformation");
+        const response = await fortnoxRequest<CompanyInfoResponse>(
+          "/3/companyinformation",
+        );
         const company = response.CompanyInformation;
 
         const output = {
@@ -105,33 +154,53 @@ Returns:
           phone: company.Phone1 || null,
           phone2: company.Phone2 || null,
           fax: company.Fax || null,
-          website: company.WWW || null
+          website: company.WWW || null,
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = formatDetailMarkdown(`Company: ${company.CompanyName}`, [
-            { label: "Company Name", value: company.CompanyName },
-            { label: "Organisation Number", value: company.OrganizationNumber },
-            { label: "Database Number", value: company.DatabaseNumber },
-            { label: "Postal Address", value: [company.Address, company.ZipCode, company.City].filter(Boolean).join(", ") },
-            { label: "Country", value: company.Country },
-            { label: "Visit Address", value: [company.VisitAddress, company.VisitZipCode, company.VisitCity].filter(Boolean).join(", ") },
-            { label: "Email", value: company.Email },
-            { label: "Phone", value: company.Phone1 },
-            { label: "Phone 2", value: company.Phone2 },
-            { label: "Fax", value: company.Fax },
-            { label: "Website", value: company.WWW }
-          ]);
+          textContent = formatDetailMarkdown(
+            `Company: ${company.CompanyName}`,
+            [
+              { label: "Company Name", value: company.CompanyName },
+              {
+                label: "Organisation Number",
+                value: company.OrganizationNumber,
+              },
+              { label: "Database Number", value: company.DatabaseNumber },
+              {
+                label: "Postal Address",
+                value: [company.Address, company.ZipCode, company.City]
+                  .filter(Boolean)
+                  .join(", "),
+              },
+              { label: "Country", value: company.Country },
+              {
+                label: "Visit Address",
+                value: [
+                  company.VisitAddress,
+                  company.VisitZipCode,
+                  company.VisitCity,
+                ]
+                  .filter(Boolean)
+                  .join(", "),
+              },
+              { label: "Email", value: company.Email },
+              { label: "Phone", value: company.Phone1 },
+              { label: "Phone 2", value: company.Phone2 },
+              { label: "Fax", value: company.Fax },
+              { label: "Website", value: company.WWW },
+            ],
+          );
         }
 
         return buildToolResponse(textContent, output);
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // List financial years
@@ -157,22 +226,24 @@ Returns:
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: ListFinancialYearsInput) => {
       try {
-        const response = await fortnoxRequest<FinancialYearsResponse>("/3/financialyears");
+        const response =
+          await fortnoxRequest<FinancialYearsResponse>("/3/financialyears");
         const financialYears = response.FinancialYears || [];
 
         const output = {
           count: financialYears.length,
           financial_years: financialYears.map((fy) => ({
             id: fy.Id,
+            financial_year_id: fy.Id,
             from_date: fy.FromDate,
             to_date: fy.ToDate,
-            accounting_method: fy.AccountingMethod || null
-          }))
+            accounting_method: fy.AccountingMethod || null,
+          })),
         };
 
         let textContent: string;
@@ -185,11 +256,13 @@ Returns:
             "Use the **ID** column when calling voucher tools (fortnox_list_vouchers, fortnox_account_activity, etc.).",
             "",
             "| ID | From Date | To Date | Accounting Method |",
-            "|----|-----------|---------|-------------------|"
+            "|----|-----------|---------|-------------------|",
           ];
 
           for (const fy of financialYears) {
-            lines.push(`| ${fy.Id} | ${fy.FromDate} | ${fy.ToDate} | ${fy.AccountingMethod || "-"} |`);
+            lines.push(
+              `| ${fy.Id} | ${fy.FromDate} | ${fy.ToDate} | ${fy.AccountingMethod || "-"} |`,
+            );
           }
 
           textContent = lines.join("\n");
@@ -199,6 +272,6 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 }

@@ -54,6 +54,7 @@ interface FortnoxVoucher {
 interface FortnoxVoucherListItem {
   VoucherSeries: string;
   VoucherNumber: number;
+  Year?: number;
   Description: string;
   TransactionDate: string;
   "@url"?: string;
@@ -76,6 +77,54 @@ function voucherRows(voucher: FortnoxVoucher, includeRemoved = false) {
   return (voucher.VoucherRows ?? []).filter(
     (row) => includeRemoved || row.Removed !== true,
   );
+}
+
+function voucherReference(
+  voucher: FortnoxVoucherListItem,
+  financialYear?: number,
+) {
+  return {
+    series: voucher.VoucherSeries,
+    number: voucher.VoucherNumber,
+    financial_year_id: voucher.Year ?? financialYear ?? null,
+  };
+}
+
+function resolveVoucherFilters(params: {
+  financial_year?: number;
+  financial_year_id?: number;
+  period?: string;
+  from_date?: string;
+  to_date?: string;
+}) {
+  const { financial_year, financial_year_id, period, from_date, to_date } =
+    params;
+  let issue: string | undefined;
+  if (
+    financial_year !== undefined &&
+    financial_year_id !== undefined &&
+    financial_year !== financial_year_id
+  ) {
+    issue = "financial_year conflicts with financial_year_id.";
+  } else if (period && (from_date || to_date)) {
+    issue = "period cannot be combined with from_date or to_date.";
+  } else if (
+    [from_date, to_date].some(
+      (date) =>
+        date !== undefined && !z.string().date().safeParse(date).success,
+    )
+  ) {
+    issue = "Date filters must be real dates in YYYY-MM-DD format.";
+  } else if (from_date && to_date && from_date > to_date) {
+    issue = "from_date must not follow to_date.";
+  }
+  if (issue)
+    throw new FortnoxError(
+      issue,
+      "INVALID_REQUEST",
+      "Correct the conflicting or invalid filters.",
+    );
+  return financial_year_id ?? financial_year;
 }
 
 type MissingVoucher = { voucher_series: string; voucher_number: number };
@@ -866,7 +915,8 @@ Examples:
           endpoint = `/3/vouchers/sublist/${encodeURIComponent(params.voucher_series)}`;
         }
 
-        queryParams.financialyear = params.financial_year;
+        const financialYear = resolveVoucherFilters(params);
+        queryParams.financialyear = financialYear;
         if (params.from_date) queryParams.fromdate = params.from_date;
         if (params.to_date) queryParams.todate = params.to_date;
 
@@ -880,16 +930,19 @@ Examples:
         const total =
           response.MetaInformation?.["@TotalResources"] || vouchers.length;
 
+        const pagination = buildPaginationMeta(
+          total,
+          params.page,
+          params.limit,
+          vouchers.length,
+        );
         const output = {
-          ...buildPaginationMeta(
-            total,
-            params.page,
-            params.limit,
-            vouchers.length,
-          ),
+          ...pagination,
+          pagination,
           vouchers: vouchers.map((v) => ({
             voucher_series: v.VoucherSeries,
             voucher_number: v.VoucherNumber,
+            voucher_ref: voucherReference(v, financialYear),
             description: v.Description,
             transaction_date: v.TransactionDate,
           })),
@@ -951,8 +1004,9 @@ Returns:
           string | number | boolean | undefined
         > = {};
 
-        if (params.financial_year) {
-          queryParams.financialyear = params.financial_year;
+        const financialYear = resolveVoucherFilters(params);
+        if (financialYear !== undefined) {
+          queryParams.financialyear = financialYear;
         }
 
         const response = await fortnoxRequest<VoucherResponse>(
@@ -967,6 +1021,7 @@ Returns:
           voucher_series: voucher.VoucherSeries,
           voucher_number: voucher.VoucherNumber,
           year: voucher.Year,
+          voucher_ref: voucherReference(voucher, financialYear),
           description: voucher.Description,
           transaction_date: voucher.TransactionDate,
           rows: voucherRows(voucher, params.include_removed).map((row) => ({
@@ -1304,16 +1359,24 @@ Examples:
         let accountRangeFrom: number | undefined;
         let accountRangeTo: number | undefined;
         if (params.account_range) {
+          if (params.account_range.from > params.account_range.to) {
+            throw new FortnoxError(
+              "account_range.from must not exceed account_range.to.",
+              "INVALID_REQUEST",
+              "Correct the account range.",
+            );
+          }
           accountRangeFrom = params.account_range.from;
           accountRangeTo = params.account_range.to;
         }
 
+        const financialYear = resolveVoucherFilters(params);
         // Build query params
         const queryParams: Record<
           string,
           string | number | boolean | undefined
         > = {
-          financialyear: params.financial_year,
+          financialyear: financialYear,
         };
 
         // Handle period convenience filter
@@ -1368,6 +1431,7 @@ Examples:
         const matchingTransactions: Array<{
           voucher_series: string;
           voucher_number: number;
+          voucher_ref: ReturnType<typeof voucherReference>;
           transaction_date: string;
           voucher_description: string;
           account: number;
@@ -1389,7 +1453,7 @@ Examples:
 
           const details = await fetchVoucherDetails(
             batch,
-            params.financial_year,
+            financialYear,
             missing,
           );
 
@@ -1400,6 +1464,7 @@ Examples:
                 matchingTransactions.push({
                   voucher_series: voucher.VoucherSeries,
                   voucher_number: voucher.VoucherNumber,
+                  voucher_ref: voucherReference(voucher, financialYear),
                   transaction_date: voucher.TransactionDate,
                   voucher_description: voucher.Description,
                   account: row.Account,
@@ -1463,11 +1528,14 @@ Examples:
           filter: {
             accounts: Array.from(accountFilter),
             account_range: params.account_range || null,
-            financial_year: params.financial_year,
+            financial_year: queryParams.financialyear,
+            financial_year_id: queryParams.financialyear ?? null,
             date_range: dateRangeDescription || null,
             voucher_series: params.voucher_series || null,
           },
           ...coverage,
+          coverage,
+          warnings: coverage.complete ? [] : [coverageWarning(coverage)],
           vouchers_scanned: coverage.succeeded,
           total_vouchers_available: totalVouchers,
           truncated: result.truncated,
@@ -1493,7 +1561,8 @@ Examples:
           if (dateRangeDescription) {
             lines.push(`**Period**: ${dateRangeDescription}`);
           }
-          lines.push(`**Financial Year**: ${params.financial_year}`);
+          if (queryParams.financialyear !== undefined)
+            lines.push(`**Financial Year**: ${queryParams.financialyear}`);
           lines.push(
             `**Vouchers Scanned**: ${coverage.succeeded} | **Matching Transactions**: ${matchingTransactions.length}`,
           );
@@ -1611,12 +1680,13 @@ Examples:
     },
     async (params: SearchVouchersInput) => {
       try {
+        const financialYear = resolveVoucherFilters(params);
         // Build query params
         const queryParams: Record<
           string,
           string | number | boolean | undefined
         > = {
-          financialyear: params.financial_year,
+          financialyear: financialYear,
         };
 
         // Handle period convenience filter
@@ -1678,6 +1748,7 @@ Examples:
         interface MatchingVoucher {
           voucher_series: string;
           voucher_number: number;
+          voucher_ref: ReturnType<typeof voucherReference>;
           transaction_date: string;
           description: string;
           matched_in: "description" | "row";
@@ -1701,7 +1772,7 @@ Examples:
 
             const details = await fetchVoucherDetails(
               batch,
-              params.financial_year,
+              financialYear,
               missing,
             );
 
@@ -1714,6 +1785,7 @@ Examples:
                 matchingVouchers.push({
                   voucher_series: voucher.VoucherSeries,
                   voucher_number: voucher.VoucherNumber,
+                  voucher_ref: voucherReference(voucher, financialYear),
                   transaction_date: voucher.TransactionDate,
                   description: voucher.Description,
                   matched_in: descriptionMatch ? "description" : "row",
@@ -1748,6 +1820,7 @@ Examples:
             matchingVouchers.push({
               voucher_series: v.VoucherSeries,
               voucher_number: v.VoucherNumber,
+              voucher_ref: voucherReference(v, financialYear),
               transaction_date: v.TransactionDate,
               description: v.Description,
               matched_in: "description",
@@ -1772,10 +1845,13 @@ Examples:
         const output: Record<string, unknown> = {
           search_text: params.search_text,
           case_sensitive: params.case_sensitive,
-          financial_year: params.financial_year,
+          financial_year: queryParams.financialyear,
+          financial_year_id: queryParams.financialyear ?? null,
           date_range: dateRangeDescription || null,
           voucher_series: params.voucher_series || null,
           ...coverage,
+          coverage,
+          warnings: coverage.complete ? [] : [coverageWarning(coverage)],
           vouchers_scanned: coverage.succeeded,
           total_vouchers_available: totalVouchers,
           truncated: result.truncated,
@@ -1797,7 +1873,8 @@ Examples:
           if (dateRangeDescription) {
             lines.push(`**Period**: ${dateRangeDescription}`);
           }
-          lines.push(`**Financial Year**: ${params.financial_year}`);
+          if (queryParams.financialyear !== undefined)
+            lines.push(`**Financial Year**: ${queryParams.financialyear}`);
           lines.push(
             `**Vouchers Scanned**: ${coverage.succeeded} | **Matches**: ${matchingVouchers.length}`,
           );
