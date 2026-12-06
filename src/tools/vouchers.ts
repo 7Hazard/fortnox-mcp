@@ -858,123 +858,159 @@ Returns:
     },
   );
 
-  // Create voucher
+  const postVoucher = async (
+    params: CreateVoucherInput,
+    original?: {
+      series: string;
+      number: number;
+      financial_year_id: number;
+    },
+  ) => {
+    try {
+      const { debit_ore } = voucherTotals(params.rows);
+      let description = params.description;
+      if (original) {
+        description = `Correction of ${original.series}${original.number} (FY ${original.financial_year_id}): ${description}`;
+        if (description.length > 200) {
+          throw new FortnoxError(
+            "Correction description exceeds 200 characters including the original reference.",
+            "INVALID_REQUEST",
+            "Shorten the description.",
+          );
+        }
+        const { Voucher: originalVoucher } =
+          await fortnoxRequest<VoucherResponse>(
+            `/3/vouchers/${encodeURIComponent(original.series)}/${original.number}`,
+            "GET",
+            undefined,
+            { financialyear: original.financial_year_id },
+          );
+        if (
+          originalVoucher?.VoucherSeries !== original.series ||
+          originalVoucher.VoucherNumber !== original.number ||
+          originalVoucher.Year !== original.financial_year_id
+        ) {
+          throw new FortnoxError(
+            "Fortnox did not confirm the original voucher reference.",
+            "NOT_FOUND",
+            "Verify the original voucher reference and company.",
+          );
+        }
+      }
+
+      const voucherData: Record<string, unknown> = {
+        VoucherSeries: params.voucher_series,
+        Description: description,
+        TransactionDate: params.transaction_date,
+        VoucherRows: params.rows.map((row) => {
+          const voucherRow: Record<string, unknown> = {
+            Account: row.account_number,
+          };
+          if (row.debit !== undefined && row.debit > 0)
+            voucherRow.Debit = row.debit;
+          if (row.credit !== undefined && row.credit > 0)
+            voucherRow.Credit = row.credit;
+          if (row.description) voucherRow.Description = row.description;
+          if (row.cost_center || params.cost_center) {
+            voucherRow.CostCenter = row.cost_center || params.cost_center;
+          }
+          if (row.project || params.project) {
+            voucherRow.Project = row.project || params.project;
+          }
+          return voucherRow;
+        }),
+      };
+
+      const response = await fortnoxRequest<VoucherResponse>(
+        "/3/vouchers",
+        "POST",
+        { Voucher: voucherData },
+        { financialyear: params.financial_year_id },
+      );
+      const voucher = response.Voucher;
+
+      const output = {
+        success: true,
+        message: `Voucher ${voucher.VoucherSeries}${voucher.VoucherNumber} created successfully`,
+        voucher_series: voucher.VoucherSeries,
+        voucher_number: voucher.VoucherNumber,
+        description: voucher.Description,
+        transaction_date: voucher.TransactionDate,
+        ...(original ? { original_voucher_ref: original } : {}),
+        voucher_ref: {
+          series: voucher.VoucherSeries,
+          number: voucher.VoucherNumber,
+          financial_year_id: voucher.Year ?? null,
+        },
+        rows:
+          voucher.VoucherRows?.map((row) => ({
+            account_number: row.Account,
+            debit: row.Debit ?? 0,
+            credit: row.Credit ?? 0,
+            description: row.Description ?? null,
+            cost_center: row.CostCenter ?? null,
+            project: row.Project ?? null,
+            removed: row.Removed === true,
+          })) ?? null,
+      };
+
+      let textContent: string;
+      if (params.response_format === ResponseFormat.JSON) {
+        textContent = JSON.stringify(output, null, 2);
+      } else {
+        textContent =
+          `# Voucher Created\n\n` +
+          `**Voucher**: ${voucher.VoucherSeries}${voucher.VoucherNumber}\n` +
+          `**Description**: ${voucher.Description}\n` +
+          `**Date**: ${formatDisplayDate(voucher.TransactionDate)}\n` +
+          `**Total**: ${formatMoney(debit_ore / 100)}\n\n` +
+          `Voucher has been successfully created and booked.`;
+      }
+
+      return buildToolResponse(textContent, output);
+    } catch (error) {
+      return buildErrorResponse(error);
+    }
+  };
+
+  const postingAnnotations = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  };
   server.registerTool(
     "fortnox_create_voucher",
     {
       title: "Create Fortnox Voucher",
-      description: `Create a new voucher (manual accounting entry) in Fortnox.
-
-IMPORTANT: The sum of debits must equal the sum of credits (balanced entry).
-
-Args:
-  - voucher_series (string): Voucher series (e.g., 'A', 'B') (required)
-  - description (string): Voucher description (required)
-  - transaction_date (string): Transaction date YYYY-MM-DD (required)
-  - rows (array): Accounting rows, minimum 2 (required)
-    - Each row: { account_number, debit?, credit?, description?, cost_center?, project? }
-  - cost_center (string): Default cost center for all rows
-  - project (string): Default project for all rows
-
-Returns:
-  The created voucher with assigned voucher number.
-
-Example:
-  Create a cash payment voucher:
-  {
-    "voucher_series": "A",
-    "description": "Office supplies payment",
-    "transaction_date": "2025-01-24",
-    "rows": [
-      { "account_number": 6110, "debit": 500, "description": "Office supplies" },
-      { "account_number": 1910, "credit": 500, "description": "Cash" }
-    ]
-  }`,
+      description:
+        "Post a new manual voucher with balanced debit and credit rows. Use fortnox_preview_voucher to check the draft without posting.",
       inputSchema: CreateVoucherSchema,
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true,
-      },
+      annotations: postingAnnotations,
     },
-    async (params: CreateVoucherInput) => {
-      try {
-        const { debit_ore } = voucherTotals(params.rows);
+    (params) => postVoucher(params),
+  );
 
-        const voucherData: Record<string, unknown> = {
-          VoucherSeries: params.voucher_series,
-          Description: params.description,
-          TransactionDate: params.transaction_date,
-          VoucherRows: params.rows.map((row) => {
-            const voucherRow: Record<string, unknown> = {
-              Account: row.account_number,
-            };
-            if (row.debit !== undefined && row.debit > 0)
-              voucherRow.Debit = row.debit;
-            if (row.credit !== undefined && row.credit > 0)
-              voucherRow.Credit = row.credit;
-            if (row.description) voucherRow.Description = row.description;
-            if (row.cost_center || params.cost_center) {
-              voucherRow.CostCenter = row.cost_center || params.cost_center;
-            }
-            if (row.project || params.project) {
-              voucherRow.Project = row.project || params.project;
-            }
-            return voucherRow;
-          }),
-        };
-
-        const response = await fortnoxRequest<VoucherResponse>(
-          "/3/vouchers",
-          "POST",
-          { Voucher: voucherData },
-          { financialyear: params.financial_year_id },
-        );
-        const voucher = response.Voucher;
-
-        const output = {
-          success: true,
-          message: `Voucher ${voucher.VoucherSeries}${voucher.VoucherNumber} created successfully`,
-          voucher_series: voucher.VoucherSeries,
-          voucher_number: voucher.VoucherNumber,
-          description: voucher.Description,
-          transaction_date: voucher.TransactionDate,
-          voucher_ref: {
-            series: voucher.VoucherSeries,
-            number: voucher.VoucherNumber,
-            financial_year_id: voucher.Year ?? null,
-          },
-          rows:
-            voucher.VoucherRows?.map((row) => ({
-              account_number: row.Account,
-              debit: row.Debit ?? 0,
-              credit: row.Credit ?? 0,
-              description: row.Description ?? null,
-              cost_center: row.CostCenter ?? null,
-              project: row.Project ?? null,
-              removed: row.Removed === true,
-            })) ?? null,
-        };
-
-        let textContent: string;
-        if (params.response_format === ResponseFormat.JSON) {
-          textContent = JSON.stringify(output, null, 2);
-        } else {
-          textContent =
-            `# Voucher Created\n\n` +
-            `**Voucher**: ${voucher.VoucherSeries}${voucher.VoucherNumber}\n` +
-            `**Description**: ${voucher.Description}\n` +
-            `**Date**: ${formatDisplayDate(voucher.TransactionDate)}\n` +
-            `**Total**: ${formatMoney(debit_ore / 100)}\n\n` +
-            `Voucher has been successfully created and booked.`;
-        }
-
-        return buildToolResponse(textContent, output);
-      } catch (error) {
-        return buildErrorResponse(error);
-      }
+  server.registerTool(
+    "fortnox_create_correction_voucher",
+    {
+      title: "Create Fortnox Correction Voucher",
+      description:
+        "Post a NEW voucher with explicit correction rows and a reference to the original. Does not edit, delete, or automatically reverse the original voucher.",
+      inputSchema: CreateVoucherSchema.extend({
+        financial_year_id: z.number().int().positive(),
+        original_voucher_ref: z
+          .object({
+            series: z.string().min(1).max(2),
+            number: z.number().int().positive(),
+            financial_year_id: z.number().int().positive(),
+          })
+          .strict(),
+      }),
+      annotations: postingAnnotations,
     },
+    ({ original_voucher_ref, ...params }) =>
+      postVoucher(params, original_voucher_ref),
   );
 
   // List voucher series

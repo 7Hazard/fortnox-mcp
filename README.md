@@ -256,6 +256,7 @@ optional `financial_year_id` and returns Fortnox's stored rows when available.
 - `fortnox_list_vouchers` - List vouchers (journal entries)
 - `fortnox_get_voucher` - Get voucher details with rows
 - `fortnox_create_voucher` - Create manual voucher
+- `fortnox_create_correction_voucher` - Post a new voucher with explicit correction rows and a reference to an existing voucher; never modifies or reverses the original automatically
 - `fortnox_list_voucher_series` - List available voucher series
 - `fortnox_account_activity` - Get activity for a specific account
 - `fortnox_search_vouchers` - Search voucher descriptions, optionally including accounting row descriptions

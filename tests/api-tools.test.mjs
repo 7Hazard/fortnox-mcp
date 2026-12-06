@@ -239,7 +239,14 @@ test("voucher preview is read-only and posting requires exact cents", async (con
   axios.defaults.adapter = async (config) => {
     requests.push(config);
     let data;
-    if (config.method === "get") {
+    if (config.method === "get" && config.url.endsWith("/3/vouchers/A/10")) {
+      data = { Voucher: { VoucherSeries: "A", VoucherNumber: 10, Year: 4 } };
+    } else if (
+      config.method === "get" &&
+      config.url.endsWith("/3/vouchers/A/12")
+    ) {
+      data = { Voucher: { VoucherSeries: "A", VoucherNumber: 12, Year: 5 } };
+    } else if (config.method === "get") {
       assert.ok(config.url.endsWith("/3/settings/lockedperiod"));
       data = { LockedPeriod: { EndDate: "2026-12-01" } };
     } else {
@@ -311,6 +318,27 @@ test("voucher preview is read-only and posting requires exact cents", async (con
   );
   assert.deepEqual(
     requests.map((request) => request.method),
+    ["get", "get", "post"],
+  );
+  const correction = (number) =>
+    call("fortnox_create_correction_voucher", {
+      ...draft,
+      transaction_date: "2026-12-02",
+      original_voucher_ref: { series: "A", number, financial_year_id: 4 },
+    });
+  const rejected = await correction(12);
+  assert.equal(rejected.structuredContent.error.code, "NOT_FOUND");
+  assert.equal(requests.at(-1).method, "get");
+  const corrected = await correction(10);
+  assert.equal(corrected.isError, undefined, corrected.content[0].text);
+  assert.equal(corrected.structuredContent.original_voucher_ref.number, 10);
+  assert.equal(corrected.structuredContent.voucher_ref.number, 11);
+  assert.equal(
+    JSON.parse(requests.at(-1).data).Voucher.Description,
+    "Correction of A10 (FY 4): Receipt",
+  );
+  assert.deepEqual(
+    requests.slice(3).map((request) => request.method),
     ["get", "get", "post"],
   );
 });
