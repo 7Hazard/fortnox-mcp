@@ -1241,7 +1241,7 @@ export function registerFortnoxApiTools(
     {
       title: "Get Fortnox Archive File",
       description:
-        "Retrieve an archive file by archive item ID. Binary files are returned as base64 in data.data.",
+        "Retrieve an archive file by archive item ID. For a voucher attachment, use its FileId as id and omit file_id. Binary files are returned as base64 in data.data.",
       inputSchema: z.object({
         id: z.string().min(1).describe("Archive item ID for the URL path."),
         path: z
@@ -1252,7 +1252,7 @@ export function registerFortnoxApiTools(
           .string()
           .optional()
           .describe(
-            "Optional file ID from a file attachment; distinct from the URL item ID.",
+            "Optional separate Fortnox fileid query parameter. Omit for a direct download by id; ignored if equal to id.",
           ),
       }),
       annotations: readOnlyAnnotations,
@@ -1260,7 +1260,9 @@ export function registerFortnoxApiTools(
     async ({ id, path, file_id }) => {
       const query_parameters: Record<string, string> = {};
       if (path !== undefined) query_parameters.path = path;
-      if (file_id !== undefined) query_parameters.fileid = file_id;
+      if (file_id !== undefined && file_id !== id) {
+        query_parameters.fileid = file_id;
+      }
       return callOperation({
         operation_id: "ArchiveController_doShow",
         path_parameters: { id },

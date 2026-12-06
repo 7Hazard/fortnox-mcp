@@ -941,6 +941,21 @@ test("dedicated tools expose permissions and forward documented inputs", async (
       download.structuredContent,
     );
 
+    for (const args of [
+      { id: "file/id" },
+      { id: "file/id", file_id: "file/id" },
+    ]) {
+      const directDownload = await client.callTool({
+        name: "fortnox_get_archive_file",
+        arguments: args,
+      });
+      assert.equal(requests.at(-1).params, undefined);
+      assert.deepEqual(
+        Buffer.from(directDownload.structuredContent.data.data, "base64"),
+        pdf,
+      );
+    }
+
     const json = await client.callTool({
       name: "fortnox_get_archive_file",
       arguments: { id: "folder" },
