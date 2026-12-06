@@ -344,6 +344,81 @@ test("voucher preview is read-only and posting requires exact cents", async (con
   );
 });
 
+test("VAT correction previews declaration deltas without Fortnox calls", async (context) => {
+  const originalAdapter = axios.defaults.adapter;
+  let calls = 0;
+  axios.defaults.adapter = async () => {
+    calls++;
+    throw new Error("Unexpected Fortnox request");
+  };
+  context.after(() => {
+    axios.defaults.adapter = originalAdapter;
+  });
+  const server = new McpServer({ name: "vat-preview-test", version: "1.0.0" });
+  registerVoucherTools(server);
+  const client = new Client({ name: "test-client", version: "1.0.0" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  context.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const params = {
+    periods: [
+      {
+        from_date: "2026-11-01",
+        to_date: "2026-11-30",
+        box_totals_ore: { 10: 199 },
+      },
+      { from_date: "2026-12-01", to_date: "2026-12-31", box_totals_ore: {} },
+    ],
+    account_boxes: [
+      { account_number: 2611, box: "10", sign: "credit_minus_debit" },
+    ],
+    corrections: ["2026-11-30", "2026-12-01"].map((transaction_date) => ({
+      transaction_date,
+      rows: [
+        { account_number: 1930, debit: 0.01 },
+        { account_number: 2611, credit: 0.01 },
+      ],
+    })),
+  };
+  const preview = (arguments_) =>
+    client.callTool({
+      name: "fortnox_preview_vat_correction",
+      arguments: arguments_,
+    });
+  const result = await preview(params);
+  assert.equal(result.isError, undefined, result.content[0].text);
+  const [november, december] = result.structuredContent.periods;
+  assert.deepEqual(november.box_changes, [
+    {
+      box: "10",
+      before_ore: 199,
+      after_ore: 200,
+      change_ore: 1,
+      before_sek: 1,
+      after_sek: 2,
+      change_sek: 1,
+    },
+  ]);
+  assert.deepEqual(november.unmapped_accounts, [1930]);
+  assert.equal(
+    november.account_changes.find((entry) => entry.account_number === 2611)
+      .debit_minus_credit_ore,
+    -1,
+  );
+  assert.equal(december.box_changes[0].change_sek, null);
+  const overlap = await preview({
+    ...params,
+    periods: [...params.periods, { ...params.periods[0] }],
+  });
+  assert.equal(overlap.isError, true);
+  assert.equal(calls, 0);
+});
+
 test("external invoice references guard draft creation and expose invoice totals", async (context) => {
   const originalAdapter = axios.defaults.adapter;
   context.after(() => {

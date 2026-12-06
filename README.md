@@ -266,6 +266,14 @@ inclusive lock date independently. Account and series availability are checked
 by Fortnox at posting, not by the preview. `fortnox_create_voucher` accepts an
 optional `financial_year_id` and returns Fortnox's stored rows when available.
 
+`fortnox_preview_vat_correction` simulates balanced corrections using supplied
+VAT periods, signed account-to-box mappings, and existing box totals in ore.
+It shows account movements and box totals before and after correction, discarding
+fractional kroner separately from each total. Missing baselines produce no
+whole-krona delta; unmapped accounts are listed for review. Verify inputs and
+reported boxes against the actual VAT return. The tool makes no Fortnox calls
+and cannot change or submit a return.
+
 - `fortnox_list_vouchers` - List vouchers (journal entries)
 - `fortnox_get_voucher` - Get voucher details with rows
 - `fortnox_create_voucher` - Create manual voucher

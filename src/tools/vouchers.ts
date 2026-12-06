@@ -193,6 +193,150 @@ async function readLockedPeriod() {
   return response.LockedPeriod?.EndDate ?? null;
 }
 
+const vatCorrectionSchema = z
+  .object({
+    periods: z
+      .array(
+        z
+          .object({
+            from_date: z.string().date(),
+            to_date: z.string().date(),
+            box_totals_ore: z.record(
+              z.string().regex(/^\d{2}$/),
+              z.number().int().safe(),
+            ),
+          })
+          .strict(),
+      )
+      .min(1)
+      .max(36),
+    account_boxes: z
+      .array(
+        z
+          .object({
+            account_number: z.number().int().min(1000).max(9999),
+            box: z.string().regex(/^\d{2}$/),
+            sign: z.enum(["debit_minus_credit", "credit_minus_debit"]),
+          })
+          .strict(),
+      )
+      .max(500),
+    corrections: z
+      .array(
+        CreateVoucherSchema.pick({ transaction_date: true, rows: true }).extend(
+          {
+            rows: CreateVoucherSchema.shape.rows.max(500),
+          },
+        ),
+      )
+      .min(1)
+      .max(100),
+  })
+  .strict();
+
+function previewVatCorrection(params: z.infer<typeof vatCorrectionSchema>) {
+  const periods = [...params.periods].sort((left, right) =>
+    left.from_date.localeCompare(right.from_date),
+  );
+  if (
+    periods.some(
+      (period, index) =>
+        period.from_date > period.to_date ||
+        (index > 0 && periods[index - 1].to_date >= period.from_date),
+    )
+  ) {
+    throw new Error(
+      "VAT periods must be ordered internally and must not overlap.",
+    );
+  }
+  const mappings = new Map<number, typeof params.account_boxes>();
+  for (const mapping of params.account_boxes) {
+    const existing = mappings.get(mapping.account_number) ?? [];
+    if (existing.some((item) => item.box === mapping.box))
+      throw new Error("Duplicate account-to-box mapping.");
+    mappings.set(mapping.account_number, [...existing, mapping]);
+  }
+  const addOre = (previous: number, change: number) => {
+    const result = previous + change;
+    if (!Number.isSafeInteger(result))
+      throw new Error("VAT totals exceed the supported integer range.");
+    return result;
+  };
+  const movements = periods.map(() => new Map<number, number>());
+  for (const correction of params.corrections) {
+    voucherTotals(correction.rows);
+    const index = periods.findIndex(
+      (period) =>
+        correction.transaction_date >= period.from_date &&
+        correction.transaction_date <= period.to_date,
+    );
+    if (index < 0)
+      throw new Error(
+        `No VAT period supplied for ${correction.transaction_date}.`,
+      );
+    for (const row of correction.rows) {
+      const amount = toOre(row.debit ?? 0) - toOre(row.credit ?? 0);
+      const accounts = movements[index];
+      accounts.set(
+        row.account_number,
+        addOre(accounts.get(row.account_number) ?? 0, amount),
+      );
+    }
+  }
+  return {
+    rounding: "truncate_toward_zero_to_whole_sek",
+    periods: periods.flatMap((period, index) => {
+      const accounts = movements[index];
+      if (!accounts.size) return [];
+      const boxes = new Map<string, number>();
+      for (const [account, amount] of accounts) {
+        for (const mapping of mappings.get(account) ?? []) {
+          const change =
+            mapping.sign === "debit_minus_credit" ? amount : -amount;
+          boxes.set(mapping.box, addOre(boxes.get(mapping.box) ?? 0, change));
+        }
+      }
+      return [
+        {
+          from_date: period.from_date,
+          to_date: period.to_date,
+          account_changes: Array.from(
+            accounts,
+            ([account_number, debit_minus_credit_ore]) => ({
+              account_number,
+              debit_minus_credit_ore,
+            }),
+          ),
+          unmapped_accounts: [...accounts.keys()].filter(
+            (account) => !mappings.has(account),
+          ),
+          box_changes: Array.from(boxes, ([box, change_ore]) => {
+            const before_ore = period.box_totals_ore[box] ?? null;
+            const after_ore =
+              before_ore === null ? null : addOre(before_ore, change_ore);
+            const before_sek =
+              before_ore === null ? null : Math.trunc(before_ore / 100) || 0;
+            const after_sek =
+              after_ore === null ? null : Math.trunc(after_ore / 100) || 0;
+            return {
+              box,
+              before_ore,
+              after_ore,
+              change_ore,
+              before_sek,
+              after_sek,
+              change_sek:
+                before_sek === null || after_sek === null
+                  ? null
+                  : after_sek - before_sek,
+            };
+          }),
+        },
+      ];
+    }),
+  };
+}
+
 async function readLedger(params: z.infer<typeof ledgerRangeSchema>) {
   if (params.from_date > params.to_date)
     throw new Error("from_date must not follow to_date.");
@@ -432,6 +576,28 @@ interface VoucherSeriesListResponse {
  * Register all voucher-related tools
  */
 export function registerVoucherTools(server: McpServer): void {
+  server.registerTool(
+    "fortnox_preview_vat_correction",
+    {
+      description:
+        "Calculate VAT correction impact from supplied periods, account-to-box mappings and pre-correction box totals in ore. Does not read, change or submit a VAT return.",
+      inputSchema: vatCorrectionSchema,
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    (params) => {
+      try {
+        const result = previewVatCorrection(params);
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
   server.registerTool(
     "fortnox_get_locked_period",
     {
