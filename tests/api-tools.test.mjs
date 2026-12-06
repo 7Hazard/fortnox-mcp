@@ -12,6 +12,7 @@ import { registerFortnoxApiTools } from "../dist/tools/api.js";
 import { enableLocalCompanyRouting } from "../dist/tools/localCompanies.js";
 import { enableToolPolicy } from "../dist/server/toolPolicy.js";
 import { registerVoucherTools } from "../dist/tools/vouchers.js";
+import { registerInvoiceTools } from "../dist/tools/invoices.js";
 
 const tools = new Map();
 registerFortnoxApiTools({
@@ -341,6 +342,95 @@ test("voucher preview is read-only and posting requires exact cents", async (con
     requests.slice(3).map((request) => request.method),
     ["get", "get", "post"],
   );
+});
+
+test("external invoice references guard draft creation and expose invoice totals", async (context) => {
+  const originalAdapter = axios.defaults.adapter;
+  context.after(() => {
+    axios.defaults.adapter = originalAdapter;
+  });
+  const registered = new Map();
+  registerInvoiceTools({
+    registerTool(name, config, handler) {
+      registered.set(name, handler);
+    },
+  });
+  const params = {
+    customer_number: "42",
+    external_invoice_reference: "EWORK-1",
+    rows: [{ description: "Consulting" }],
+  };
+  let posted = 0;
+  let omitReference = false;
+  const invoice = {
+    DocumentNumber: "20",
+    CustomerNumber: "42",
+    ExternalInvoiceReference1: "EWORK-1",
+    Net: 100,
+    TotalVAT: 25,
+    Total: 125,
+    Balance: 125,
+    InvoiceRows: [{ VAT: 25, TotalExcludingVAT: 100, Total: 125 }],
+  };
+  axios.defaults.adapter = async (config) => {
+    let data;
+    if (config.method === "post") {
+      posted++;
+      assert.equal(
+        JSON.parse(config.data).Invoice.ExternalInvoiceReference1,
+        "EWORK-1",
+      );
+      data = { Invoice: invoice };
+    } else if (config.url.endsWith("/invoices/20")) {
+      data = { Invoice: invoice };
+    } else {
+      assert.equal(config.params.customernumber, "42");
+      assert.equal(config.params.externalinvoicereference1, "EWORK-1");
+      const Invoices = omitReference
+        ? [{ DocumentNumber: "20", CustomerNumber: "42" }]
+        : posted
+          ? [invoice]
+          : [];
+      data = {
+        Invoices,
+        MetaInformation: { "@TotalResources": Invoices.length },
+      };
+    }
+    return { status: 200, headers: {}, config, data };
+  };
+  const create = () => registered.get("fortnox_create_invoice")(params);
+  const [created, pending] = await Promise.all([create(), create()]);
+  assert.equal(created.isError, undefined, created.content[0].text);
+  assert.equal(
+    pending.structuredContent.error.code,
+    "INVOICE_CREATION_IN_PROGRESS",
+  );
+  assert.equal(
+    (await create()).structuredContent.error.code,
+    "DUPLICATE_INVOICE_REFERENCE",
+  );
+  const found = await registered.get(
+    "fortnox_find_invoices_by_external_reference",
+  )(params);
+  assert.deepEqual(found.structuredContent, {
+    complete: true,
+    matches: [{ document_number: "20", cancelled: null }],
+  });
+  omitReference = true;
+  assert.equal(
+    (await create()).structuredContent.error.code,
+    "INVOICE_REFERENCE_UNVERIFIED",
+  );
+  assert.equal(posted, 1);
+  const result = await registered.get("fortnox_get_invoice")({
+    document_number: "20",
+    response_format: "json",
+  });
+  assert.equal(result.structuredContent.net, 100);
+  assert.equal(result.structuredContent.remaining_balance, 125);
+  assert.deepEqual(result.structuredContent.vat_by_rate, [
+    { rate: 25, vat_ore: 2500 },
+  ]);
 });
 
 test("local MCP policy hides and blocks writes and requires separate operation grants", async (context) => {

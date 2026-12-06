@@ -36,6 +36,7 @@ interface FortnoxInvoicePayment {
   InvoiceTotal?: string;
   VoucherNumber?: number;
   VoucherSeries?: string;
+  VoucherYear?: number;
   "@url"?: string;
 }
 
@@ -194,6 +195,14 @@ Returns:
           invoice_total: p.InvoiceTotal || null,
           voucher_number: p.VoucherNumber || null,
           voucher_series: p.VoucherSeries || null,
+          voucher_ref:
+            p.VoucherSeries && p.VoucherNumber
+              ? {
+                  series: p.VoucherSeries,
+                  number: p.VoucherNumber,
+                  voucher_year: p.VoucherYear ?? null,
+                }
+              : null,
         };
 
         const textContent =

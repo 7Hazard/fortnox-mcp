@@ -124,6 +124,19 @@ files: Fortnox refresh tokens are single-use.
 - `fortnox_list_invoices` - List invoices with filtering
 - `fortnox_get_invoice` - Get invoice details with line items
 - `fortnox_create_invoice` - Create new invoice
+- `fortnox_find_invoices_by_external_reference` - Find invoices by customer and exact external reference
+
+For self-billed invoices, pass `external_invoice_reference` when creating the
+draft. The tool checks Fortnox `ExternalInvoiceReference1` for the same customer
+and blocks known duplicates, incomplete searches, and concurrent attempts for the
+same connection in this server process. This is not an atomic uniqueness guarantee
+across processes or other Fortnox clients. After an uncertain write, look up the
+reference before retrying. Draft creation, attaching files, bookkeeping, sending,
+and payment remain separate actions.
+
+Invoice details expose `net`, `total_vat`, and `remaining_balance` when supplied.
+`vat_by_rate` is only returned when the row amounts reconcile to Fortnox's VAT
+total. Payment details include `voucher_ref` when Fortnox returns a voucher.
 - `fortnox_update_invoice` - Update draft invoice
 - `fortnox_bookkeep_invoice` - Bookkeep invoice
 - `fortnox_cancel_invoice` - Cancel invoice

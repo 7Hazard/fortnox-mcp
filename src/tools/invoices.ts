@@ -1,5 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { z } from "zod";
+import { getRequestContext } from "../auth/context.js";
 import { fortnoxRequest, fetchAllPages } from "../services/api.js";
+import { FortnoxError } from "../services/errors.js";
 import { ResponseFormat } from "../constants.js";
 import {
   buildToolResponse,
@@ -9,13 +12,17 @@ import {
   formatBoolean,
   formatListMarkdown,
   formatDetailMarkdown,
-  buildPaginationMeta
+  buildPaginationMeta,
 } from "../services/formatters.js";
-import { periodToDateRange, getPeriodDescription } from "../services/dateHelpers.js";
+import {
+  periodToDateRange,
+  getPeriodDescription,
+} from "../services/dateHelpers.js";
 import {
   ListInvoicesSchema,
   GetInvoiceSchema,
   CreateInvoiceSchema,
+  ExternalInvoiceReferenceSchema,
   UpdateInvoiceSchema,
   InvoiceActionSchema,
   SendInvoiceEmailSchema,
@@ -24,7 +31,7 @@ import {
   type CreateInvoiceInput,
   type UpdateInvoiceInput,
   type InvoiceActionInput,
-  type SendInvoiceEmailInput
+  type SendInvoiceEmailInput,
 } from "../schemas/invoices.js";
 
 // API response types
@@ -37,6 +44,7 @@ interface FortnoxInvoiceRow {
   Discount?: number;
   Total?: number;
   VAT?: number;
+  TotalExcludingVAT?: number;
   AccountNumber?: number;
 }
 
@@ -48,6 +56,9 @@ interface FortnoxInvoice {
   DueDate?: string;
   Total?: number;
   Balance?: number;
+  Net?: number;
+  TotalVAT?: number;
+  ExternalInvoiceReference1?: string;
   Currency?: string;
   Booked?: boolean;
   Cancelled?: boolean;
@@ -64,6 +75,7 @@ interface FortnoxInvoice {
 interface FortnoxInvoiceListItem {
   DocumentNumber: string;
   CustomerNumber: string;
+  ExternalInvoiceReference1?: string;
   CustomerName?: string;
   InvoiceDate?: string;
   DueDate?: string;
@@ -88,10 +100,107 @@ interface InvoiceResponse {
   Invoice: FortnoxInvoice;
 }
 
+const pendingInvoiceReferences = new Set<string>();
+
+async function findInvoiceReference(customerNumber: string, reference: string) {
+  const result = await fetchAllPages<
+    FortnoxInvoiceListItem,
+    InvoiceListResponse
+  >(
+    "/3/invoices",
+    { customernumber: customerNumber, externalinvoicereference1: reference },
+    (response) => response.Invoices,
+    (response) => {
+      const total = response.MetaInformation?.["@TotalResources"];
+      if (total === undefined || !Number.isSafeInteger(total) || total < 0) {
+        throw new FortnoxError(
+          "Fortnox did not return invoice search coverage.",
+          "UPSTREAM_ERROR",
+          "Verify the reference in Fortnox before creating an invoice.",
+        );
+      }
+      return total;
+    },
+  );
+  return {
+    complete:
+      !result.truncated &&
+      result.items.length === result.total &&
+      result.items.every(
+        (invoice) => typeof invoice.ExternalInvoiceReference1 === "string",
+      ),
+    matches: result.items
+      .filter(
+        (invoice) =>
+          invoice.CustomerNumber === customerNumber &&
+          invoice.ExternalInvoiceReference1 === reference,
+      )
+      .map((invoice) => ({
+        document_number: invoice.DocumentNumber,
+        cancelled: invoice.Cancelled ?? null,
+      })),
+  };
+}
+
+function invoiceVatByRate(
+  rows: FortnoxInvoiceRow[] | undefined,
+  totalVat: number | undefined,
+) {
+  if (!rows?.length || totalVat == null) return null;
+  const rates = new Map<number, number>();
+  for (const row of rows) {
+    if (
+      !Number.isFinite(row.VAT) ||
+      row.VAT === undefined ||
+      row.Total == null ||
+      row.TotalExcludingVAT == null
+    )
+      return null;
+    const vatOre =
+      Math.round(row.Total * 100) - Math.round(row.TotalExcludingVAT * 100);
+    if (!Number.isSafeInteger(vatOre)) return null;
+    rates.set(row.VAT, (rates.get(row.VAT) ?? 0) + vatOre);
+  }
+  if (
+    Array.from(rates.values()).reduce((sum, amount) => sum + amount, 0) !==
+    Math.round(totalVat * 100)
+  )
+    return null;
+  return Array.from(rates, ([rate, vat_ore]) => ({ rate, vat_ore }));
+}
+
 /**
  * Register all invoice-related tools
  */
 export function registerInvoiceTools(server: McpServer): void {
+  server.registerTool(
+    "fortnox_find_invoices_by_external_reference",
+    {
+      description:
+        "Find invoices by exact customer number and external invoice reference, including cancelled invoices. Check complete before inferring absence.",
+      inputSchema: z.object({
+        customer_number: z.string().min(1),
+        external_invoice_reference: ExternalInvoiceReferenceSchema,
+      }),
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
+    },
+    async (params) => {
+      try {
+        const result = await findInvoiceReference(
+          params.customer_number,
+          params.external_invoice_reference,
+        );
+        return buildToolResponse(JSON.stringify(result), result);
+      } catch (error) {
+        return buildErrorResponse(error);
+      }
+    },
+  );
   // List invoices
   server.registerTool(
     "fortnox_list_invoices",
@@ -138,16 +247,20 @@ Error Handling:
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: ListInvoicesInput) => {
       try {
         // Build query params
-        const queryParams: Record<string, string | number | boolean | undefined> = {};
+        const queryParams: Record<
+          string,
+          string | number | boolean | undefined
+        > = {};
 
         if (params.filter) queryParams.filter = params.filter;
-        if (params.customer_number) queryParams.customernumber = params.customer_number;
+        if (params.customer_number)
+          queryParams.customernumber = params.customer_number;
 
         // Handle period convenience filter (overrides explicit dates)
         if (params.period) {
@@ -159,8 +272,10 @@ Error Handling:
           if (params.to_date) queryParams.todate = params.to_date;
         }
 
-        if (params.from_final_pay_date) queryParams.fromfinalpaydate = params.from_final_pay_date;
-        if (params.to_final_pay_date) queryParams.tofinalpaydate = params.to_final_pay_date;
+        if (params.from_final_pay_date)
+          queryParams.fromfinalpaydate = params.from_final_pay_date;
+        if (params.to_final_pay_date)
+          queryParams.tofinalpaydate = params.to_final_pay_date;
 
         // Handle sorting
         if (params.sortby) queryParams.sortby = params.sortby;
@@ -174,11 +289,14 @@ Error Handling:
 
         if (params.fetch_all) {
           // Use fetchAllPages for complete dataset
-          const result = await fetchAllPages<FortnoxInvoiceListItem, InvoiceListResponse>(
+          const result = await fetchAllPages<
+            FortnoxInvoiceListItem,
+            InvoiceListResponse
+          >(
             "/3/invoices",
             queryParams,
             (r) => r.Invoices || [],
-            (r) => r.MetaInformation?.["@TotalResources"] || 0
+            (r) => r.MetaInformation?.["@TotalResources"] || 0,
           );
           invoices = result.items;
           total = result.total;
@@ -190,17 +308,27 @@ Error Handling:
           queryParams.limit = params.limit;
           queryParams.page = params.page;
 
-          const response = await fortnoxRequest<InvoiceListResponse>("/3/invoices", "GET", undefined, queryParams);
+          const response = await fortnoxRequest<InvoiceListResponse>(
+            "/3/invoices",
+            "GET",
+            undefined,
+            queryParams,
+          );
           invoices = response.Invoices || [];
-          total = response.MetaInformation?.["@TotalResources"] || invoices.length;
+          total =
+            response.MetaInformation?.["@TotalResources"] || invoices.length;
         }
 
         // Apply client-side amount filters
         if (params.min_amount !== undefined) {
-          invoices = invoices.filter(inv => (inv.Total || 0) >= params.min_amount!);
+          invoices = invoices.filter(
+            (inv) => (inv.Total || 0) >= params.min_amount!,
+          );
         }
         if (params.max_amount !== undefined) {
-          invoices = invoices.filter(inv => (inv.Total || 0) <= params.max_amount!);
+          invoices = invoices.filter(
+            (inv) => (inv.Total || 0) <= params.max_amount!,
+          );
         }
 
         // Build pagination metadata
@@ -211,16 +339,26 @@ Error Handling:
               fetched_all: true,
               pages_fetched: pagesFetched,
               truncated,
-              truncation_reason: truncationReason
+              truncation_reason: truncationReason,
             }
           : {
-              ...buildPaginationMeta(total, params.page, params.limit, invoices.length),
-              next_offset: params.page * params.limit < total ? params.page * params.limit : undefined
+              ...buildPaginationMeta(
+                total,
+                params.page,
+                params.limit,
+                invoices.length,
+              ),
+              next_offset:
+                params.page * params.limit < total
+                  ? params.page * params.limit
+                  : undefined,
             };
 
         const output = {
           ...paginationMeta,
-          period_description: params.period ? getPeriodDescription(params.period) : undefined,
+          period_description: params.period
+            ? getPeriodDescription(params.period)
+            : undefined,
           invoices: invoices.map((inv) => ({
             document_number: inv.DocumentNumber,
             customer_number: inv.CustomerNumber,
@@ -231,8 +369,8 @@ Error Handling:
             balance: inv.Balance || 0,
             currency: inv.Currency || "SEK",
             booked: inv.Booked ?? false,
-            cancelled: inv.Cancelled ?? false
-          }))
+            cancelled: inv.Cancelled ?? false,
+          })),
         };
 
         let textContent: string;
@@ -249,7 +387,7 @@ Error Handling:
               `# ${title}`,
               "",
               `Showing ${invoices.length} of ${total} total invoices`,
-              `(${pagesFetched} pages fetched)`
+              `(${pagesFetched} pages fetched)`,
             ];
 
             if (truncated) {
@@ -260,13 +398,23 @@ Error Handling:
             lines.push("");
 
             for (const inv of invoices) {
-              const status = inv.Cancelled ? "CANCELLED" :
-                (inv.Balance === 0 ? "PAID" :
-                  (inv.Booked ? "BOOKED" : "DRAFT"));
+              const status = inv.Cancelled
+                ? "CANCELLED"
+                : inv.Balance === 0
+                  ? "PAID"
+                  : inv.Booked
+                    ? "BOOKED"
+                    : "DRAFT";
               lines.push(`## Invoice #${inv.DocumentNumber}`);
-              lines.push(`- **Customer**: ${inv.CustomerName || inv.CustomerNumber}`);
-              lines.push(`- **Date**: ${formatDisplayDate(inv.InvoiceDate)} | **Due**: ${formatDisplayDate(inv.DueDate)}`);
-              lines.push(`- **Total**: ${formatMoney(inv.Total, inv.Currency)} | **Balance**: ${formatMoney(inv.Balance, inv.Currency)}`);
+              lines.push(
+                `- **Customer**: ${inv.CustomerName || inv.CustomerNumber}`,
+              );
+              lines.push(
+                `- **Date**: ${formatDisplayDate(inv.InvoiceDate)} | **Due**: ${formatDisplayDate(inv.DueDate)}`,
+              );
+              lines.push(
+                `- **Total**: ${formatMoney(inv.Total, inv.Currency)} | **Balance**: ${formatMoney(inv.Balance, inv.Currency)}`,
+              );
               lines.push(`- **Status**: ${status}`);
               lines.push("");
             }
@@ -280,15 +428,21 @@ Error Handling:
               params.page,
               params.limit,
               (inv) => {
-                const status = inv.Cancelled ? "CANCELLED" :
-                  (inv.Balance === 0 ? "PAID" :
-                    (inv.Booked ? "BOOKED" : "DRAFT"));
-                return `## Invoice #${inv.DocumentNumber}\n` +
+                const status = inv.Cancelled
+                  ? "CANCELLED"
+                  : inv.Balance === 0
+                    ? "PAID"
+                    : inv.Booked
+                      ? "BOOKED"
+                      : "DRAFT";
+                return (
+                  `## Invoice #${inv.DocumentNumber}\n` +
                   `- **Customer**: ${inv.CustomerName || inv.CustomerNumber}\n` +
                   `- **Date**: ${formatDisplayDate(inv.InvoiceDate)} | **Due**: ${formatDisplayDate(inv.DueDate)}\n` +
                   `- **Total**: ${formatMoney(inv.Total, inv.Currency)} | **Balance**: ${formatMoney(inv.Balance, inv.Currency)}\n` +
-                  `- **Status**: ${status}`;
-              }
+                  `- **Status**: ${status}`
+                );
+              },
             );
           }
         }
@@ -297,7 +451,7 @@ Error Handling:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // Get single invoice
@@ -318,13 +472,13 @@ Returns:
         readOnlyHint: true,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: GetInvoiceInput) => {
       try {
         const response = await fortnoxRequest<InvoiceResponse>(
-          `/3/invoices/${encodeURIComponent(params.document_number)}`
+          `/3/invoices/${encodeURIComponent(params.document_number)}`,
         );
         const invoice = response.Invoice;
 
@@ -336,6 +490,11 @@ Returns:
           due_date: invoice.DueDate || null,
           total: invoice.Total || 0,
           balance: invoice.Balance || 0,
+          remaining_balance: invoice.Balance ?? null,
+          net: invoice.Net ?? null,
+          total_vat: invoice.TotalVAT ?? null,
+          vat_by_rate: invoiceVatByRate(invoice.InvoiceRows, invoice.TotalVAT),
+          external_invoice_reference: invoice.ExternalInvoiceReference1 ?? null,
           currency: invoice.Currency || "SEK",
           ocr: invoice.OCR || null,
           our_reference: invoice.OurReference || null,
@@ -354,17 +513,21 @@ Returns:
             discount: row.Discount || 0,
             total: row.Total || 0,
             vat: row.VAT || 0,
-            account_number: row.AccountNumber || null
-          }))
+            account_number: row.AccountNumber || null,
+          })),
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          const status = invoice.Cancelled ? "CANCELLED" :
-            (invoice.Balance === 0 ? "PAID" :
-              (invoice.Booked ? "BOOKED" : "DRAFT"));
+          const status = invoice.Cancelled
+            ? "CANCELLED"
+            : invoice.Balance === 0
+              ? "PAID"
+              : invoice.Booked
+                ? "BOOKED"
+                : "DRAFT";
 
           const lines = [
             `# Invoice #${invoice.DocumentNumber}`,
@@ -383,7 +546,7 @@ Returns:
             "## Amounts",
             `- **Total**: ${formatMoney(invoice.Total, invoice.Currency)}`,
             `- **Balance**: ${formatMoney(invoice.Balance, invoice.Currency)}`,
-            ""
+            "",
           ];
 
           if (invoice.InvoiceRows && invoice.InvoiceRows.length > 0) {
@@ -392,7 +555,7 @@ Returns:
             lines.push("|-------------|-----|-------|-------|");
             for (const row of invoice.InvoiceRows) {
               lines.push(
-                `| ${row.Description || row.ArticleNumber || "-"} | ${row.DeliveredQuantity || 1} | ${formatMoney(row.Price)} | ${formatMoney(row.Total)} |`
+                `| ${row.Description || row.ArticleNumber || "-"} | ${row.DeliveredQuantity || 1} | ${formatMoney(row.Price)} | ${formatMoney(row.Total)} |`,
               );
             }
           }
@@ -411,7 +574,7 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // Create invoice
@@ -448,43 +611,90 @@ Example rows:
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: CreateInvoiceInput) => {
+      let pendingKey: string | undefined;
       try {
+        const reference = params.external_invoice_reference;
+        if (reference !== undefined) {
+          const context = getRequestContext();
+          const key = JSON.stringify([
+            context?.userId,
+            context?.account,
+            params.customer_number,
+            reference,
+          ]);
+          if (pendingInvoiceReferences.has(key)) {
+            throw new FortnoxError(
+              "An invoice request with this reference is already in progress.",
+              "INVOICE_CREATION_IN_PROGRESS",
+              "Wait for the first request and look up the reference before retrying.",
+            );
+          }
+          pendingInvoiceReferences.add(key);
+          pendingKey = key;
+          const check = await findInvoiceReference(
+            params.customer_number,
+            reference,
+          );
+          if (check.matches.length) {
+            throw new FortnoxError(
+              `External reference already belongs to invoice ${check.matches.map((invoice) => invoice.document_number).join(", ")}.`,
+              "DUPLICATE_INVOICE_REFERENCE",
+              "Use the existing invoice or verify the reference with the customer.",
+            );
+          }
+          if (!check.complete) {
+            throw new FortnoxError(
+              "Could not verify that the external invoice reference is unused.",
+              "INVOICE_REFERENCE_UNVERIFIED",
+              "Look up the reference in Fortnox before creating the invoice.",
+            );
+          }
+        }
         const invoiceData: Record<string, unknown> = {
           CustomerNumber: params.customer_number,
           InvoiceRows: params.rows.map((row) => {
             const invoiceRow: Record<string, unknown> = {};
-            if (row.article_number) invoiceRow.ArticleNumber = row.article_number;
+            if (row.article_number)
+              invoiceRow.ArticleNumber = row.article_number;
             if (row.description) invoiceRow.Description = row.description;
-            if (row.quantity !== undefined) invoiceRow.DeliveredQuantity = row.quantity;
+            if (row.quantity !== undefined)
+              invoiceRow.DeliveredQuantity = row.quantity;
             if (row.unit) invoiceRow.Unit = row.unit;
             if (row.price !== undefined) invoiceRow.Price = row.price;
             if (row.discount !== undefined) invoiceRow.Discount = row.discount;
-            if (row.account_number !== undefined) invoiceRow.AccountNumber = row.account_number;
+            if (row.account_number !== undefined)
+              invoiceRow.AccountNumber = row.account_number;
             if (row.vat !== undefined) invoiceRow.VAT = row.vat;
             return invoiceRow;
-          })
+          }),
         };
 
         if (params.invoice_date) invoiceData.InvoiceDate = params.invoice_date;
+        if (reference !== undefined)
+          invoiceData.ExternalInvoiceReference1 = reference;
         if (params.due_date) invoiceData.DueDate = params.due_date;
-        if (params.our_reference) invoiceData.OurReference = params.our_reference;
-        if (params.your_reference) invoiceData.YourReference = params.your_reference;
+        if (params.our_reference)
+          invoiceData.OurReference = params.our_reference;
+        if (params.your_reference)
+          invoiceData.YourReference = params.your_reference;
         if (params.invoice_type) invoiceData.InvoiceType = params.invoice_type;
         if (params.currency) invoiceData.Currency = params.currency;
-        if (params.terms_of_payment) invoiceData.TermsOfPayment = params.terms_of_payment;
+        if (params.terms_of_payment)
+          invoiceData.TermsOfPayment = params.terms_of_payment;
         if (params.comments) invoiceData.Comments = params.comments;
         if (params.remarks) invoiceData.Remarks = params.remarks;
         if (params.freight !== undefined) invoiceData.Freight = params.freight;
-        if (params.administration_fee !== undefined) invoiceData.AdministrationFee = params.administration_fee;
+        if (params.administration_fee !== undefined)
+          invoiceData.AdministrationFee = params.administration_fee;
 
         const response = await fortnoxRequest<InvoiceResponse>(
           "/3/invoices",
           "POST",
-          { Invoice: invoiceData }
+          { Invoice: invoiceData },
         );
         const invoice = response.Invoice;
 
@@ -495,14 +705,16 @@ Example rows:
           customer_number: invoice.CustomerNumber,
           customer_name: invoice.CustomerName || null,
           total: invoice.Total || 0,
-          currency: invoice.Currency || "SEK"
+          external_invoice_reference: invoice.ExternalInvoiceReference1 ?? null,
+          currency: invoice.Currency || "SEK",
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = `# Invoice Created\n\n` +
+          textContent =
+            `# Invoice Created\n\n` +
             `**Document Number**: ${invoice.DocumentNumber}\n` +
             `**Customer**: ${invoice.CustomerName || invoice.CustomerNumber}\n` +
             `**Total**: ${formatMoney(invoice.Total, invoice.Currency)}\n\n` +
@@ -512,8 +724,11 @@ Example rows:
         return buildToolResponse(textContent, output);
       } catch (error) {
         return buildErrorResponse(error);
+      } finally {
+        if (pendingKey !== undefined)
+          pendingInvoiceReferences.delete(pendingKey);
       }
-    }
+    },
   );
 
   // Update invoice
@@ -535,8 +750,8 @@ Returns:
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: true,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: UpdateInvoiceInput) => {
       try {
@@ -545,13 +760,16 @@ Returns:
         if (params.rows) {
           invoiceData.InvoiceRows = params.rows.map((row) => {
             const invoiceRow: Record<string, unknown> = {};
-            if (row.article_number) invoiceRow.ArticleNumber = row.article_number;
+            if (row.article_number)
+              invoiceRow.ArticleNumber = row.article_number;
             if (row.description) invoiceRow.Description = row.description;
-            if (row.quantity !== undefined) invoiceRow.DeliveredQuantity = row.quantity;
+            if (row.quantity !== undefined)
+              invoiceRow.DeliveredQuantity = row.quantity;
             if (row.unit) invoiceRow.Unit = row.unit;
             if (row.price !== undefined) invoiceRow.Price = row.price;
             if (row.discount !== undefined) invoiceRow.Discount = row.discount;
-            if (row.account_number !== undefined) invoiceRow.AccountNumber = row.account_number;
+            if (row.account_number !== undefined)
+              invoiceRow.AccountNumber = row.account_number;
             if (row.vat !== undefined) invoiceRow.VAT = row.vat;
             return invoiceRow;
           });
@@ -559,17 +777,20 @@ Returns:
 
         if (params.invoice_date) invoiceData.InvoiceDate = params.invoice_date;
         if (params.due_date) invoiceData.DueDate = params.due_date;
-        if (params.our_reference) invoiceData.OurReference = params.our_reference;
-        if (params.your_reference) invoiceData.YourReference = params.your_reference;
+        if (params.our_reference)
+          invoiceData.OurReference = params.our_reference;
+        if (params.your_reference)
+          invoiceData.YourReference = params.your_reference;
         if (params.comments) invoiceData.Comments = params.comments;
         if (params.remarks) invoiceData.Remarks = params.remarks;
         if (params.freight !== undefined) invoiceData.Freight = params.freight;
-        if (params.administration_fee !== undefined) invoiceData.AdministrationFee = params.administration_fee;
+        if (params.administration_fee !== undefined)
+          invoiceData.AdministrationFee = params.administration_fee;
 
         const response = await fortnoxRequest<InvoiceResponse>(
           `/3/invoices/${encodeURIComponent(params.document_number)}`,
           "PUT",
-          { Invoice: invoiceData }
+          { Invoice: invoiceData },
         );
         const invoice = response.Invoice;
 
@@ -577,14 +798,15 @@ Returns:
           success: true,
           message: `Invoice #${invoice.DocumentNumber} updated successfully`,
           document_number: invoice.DocumentNumber,
-          total: invoice.Total || 0
+          total: invoice.Total || 0,
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = `# Invoice Updated\n\n` +
+          textContent =
+            `# Invoice Updated\n\n` +
             `**Document Number**: ${invoice.DocumentNumber}\n` +
             `**Total**: ${formatMoney(invoice.Total, invoice.Currency)}\n\n` +
             `Invoice has been updated.`;
@@ -594,7 +816,7 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // Bookkeep invoice
@@ -615,14 +837,14 @@ Returns:
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: InvoiceActionInput) => {
       try {
         const response = await fortnoxRequest<InvoiceResponse>(
           `/3/invoices/${encodeURIComponent(params.document_number)}/bookkeep`,
-          "PUT"
+          "PUT",
         );
         const invoice = response.Invoice;
 
@@ -630,14 +852,15 @@ Returns:
           success: true,
           message: `Invoice #${invoice.DocumentNumber} has been booked`,
           document_number: invoice.DocumentNumber,
-          booked: true
+          booked: true,
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = `# Invoice Booked\n\n` +
+          textContent =
+            `# Invoice Booked\n\n` +
             `Invoice **#${invoice.DocumentNumber}** has been successfully booked.\n\n` +
             `Accounting entries have been created.`;
         }
@@ -646,7 +869,7 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // Cancel invoice
@@ -667,14 +890,14 @@ Returns:
         readOnlyHint: false,
         destructiveHint: true,
         idempotentHint: false,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: InvoiceActionInput) => {
       try {
         const response = await fortnoxRequest<InvoiceResponse>(
           `/3/invoices/${encodeURIComponent(params.document_number)}/cancel`,
-          "PUT"
+          "PUT",
         );
         const invoice = response.Invoice;
 
@@ -682,14 +905,15 @@ Returns:
           success: true,
           message: `Invoice #${invoice.DocumentNumber} has been cancelled`,
           document_number: invoice.DocumentNumber,
-          cancelled: true
+          cancelled: true,
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = `# Invoice Cancelled\n\n` +
+          textContent =
+            `# Invoice Cancelled\n\n` +
             `Invoice **#${invoice.DocumentNumber}** has been cancelled.`;
         }
 
@@ -697,7 +921,7 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // Credit invoice
@@ -718,14 +942,14 @@ Returns:
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: InvoiceActionInput) => {
       try {
         const response = await fortnoxRequest<InvoiceResponse>(
           `/3/invoices/${encodeURIComponent(params.document_number)}/credit`,
-          "PUT"
+          "PUT",
         );
         const creditInvoice = response.Invoice;
 
@@ -734,14 +958,15 @@ Returns:
           message: `Credit invoice #${creditInvoice.DocumentNumber} created for invoice #${params.document_number}`,
           original_document_number: params.document_number,
           credit_document_number: creditInvoice.DocumentNumber,
-          total: creditInvoice.Total || 0
+          total: creditInvoice.Total || 0,
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = `# Credit Invoice Created\n\n` +
+          textContent =
+            `# Credit Invoice Created\n\n` +
             `**Credit Invoice**: #${creditInvoice.DocumentNumber}\n` +
             `**Original Invoice**: #${params.document_number}\n` +
             `**Total**: ${formatMoney(creditInvoice.Total, creditInvoice.Currency)}`;
@@ -751,7 +976,7 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 
   // Send invoice by email
@@ -774,14 +999,14 @@ Returns:
         readOnlyHint: false,
         destructiveHint: false,
         idempotentHint: false,
-        openWorldHint: true
-      }
+        openWorldHint: true,
+      },
     },
     async (params: SendInvoiceEmailInput) => {
       try {
         const response = await fortnoxRequest<InvoiceResponse>(
           `/3/invoices/${encodeURIComponent(params.document_number)}/email`,
-          "PUT"
+          "PUT",
         );
         const invoice = response.Invoice;
 
@@ -789,14 +1014,15 @@ Returns:
           success: true,
           message: `Invoice #${invoice.DocumentNumber} sent by email`,
           document_number: invoice.DocumentNumber,
-          sent: true
+          sent: true,
         };
 
         let textContent: string;
         if (params.response_format === ResponseFormat.JSON) {
           textContent = JSON.stringify(output, null, 2);
         } else {
-          textContent = `# Invoice Sent\n\n` +
+          textContent =
+            `# Invoice Sent\n\n` +
             `Invoice **#${invoice.DocumentNumber}** has been sent by email to the customer.`;
         }
 
@@ -804,6 +1030,6 @@ Returns:
       } catch (error) {
         return buildErrorResponse(error);
       }
-    }
+    },
   );
 }
